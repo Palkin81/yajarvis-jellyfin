@@ -169,8 +169,8 @@ plugin.music({ op = "seek", args = { delta = 999, abs = true } })
 assert_contains(play_calls[#play_calls].url, "StartTimeTicks=490000000", "absolute seek clamp")
 print("PASS: relative and absolute seek")
 
-plugin.music({ op = "repeat", args = { mode = "one" } })
-assert_equal(plugin.music({ op = "snapshot" }).value.repeat_mode, "one", "repeat one")
+plugin.music({ op = "repeat", args = { on = true } })
+assert_equal(plugin.music({ op = "snapshot" }).value.repeat_mode, "one", "repeat on maps to one")
 audio_state = { playing = false, buffering = false, ended = true, pos = 49, dur = 50, error = "", generation = audio_generation }
 local repeat_count = #play_calls
 timer_callback()
@@ -187,7 +187,11 @@ plugin.music({ op = "repeat", args = { mode = "off" } })
 plugin.music({ op = "shuffle", args = { on = true } })
 assert_equal(plugin.music({ op = "snapshot" }).value.shuffle, true, "shuffle enabled")
 plugin.music({ op = "shuffle", args = { on = false } })
-print("PASS: repeat modes and shuffle")
+plugin.music({ op = "radio", args = { on = false } })
+assert_equal(plugin.music({ op = "snapshot" }).value.radio, false, "radio mode disabled")
+plugin.music({ op = "radio", args = { on = true } })
+assert_equal(plugin.music({ op = "snapshot" }).value.radio, true, "radio mode enabled")
+print("PASS: repeat modes, shuffle and radio mode")
 
 plugin.music({ op = "queue_move", args = { index = 0, to = 1 } })
 local selected_id = plugin.music({ op = "snapshot" }).value.next[1].ID

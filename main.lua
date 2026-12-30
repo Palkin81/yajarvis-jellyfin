@@ -5,6 +5,7 @@ local state = {
   queue = {},
   prev_stack = {},
   shuffle = false,
+  radio = true,
   repeat_mode = "off",
   track = nil,
   pos = 0,
@@ -202,7 +203,7 @@ local function shuffle_queue()
 end
 
 local function next_track(autofill)
-  if #state.queue == 0 and autofill then fill_queue() end
+  if #state.queue == 0 and autofill and state.radio then fill_queue() end
   local track = table.remove(state.queue, 1)
   if not track then
     reset_playback()
@@ -247,7 +248,7 @@ local function remote_state()
     paused = state.phase == "paused",
     proposal = false,
     personal_search = false,
-    ["repeat"] = state.repeat_mode ~= "off",
+    ["repeat"] = state.repeat_mode == "one",
     cur = track,
     pos = active and current_position() or 0,
     status = status,
@@ -282,8 +283,8 @@ local function build_snapshot()
     can_reorder = true,
     repeat_mode = state.repeat_mode,
     shuffle = state.shuffle,
-    radio = true,
-    ["repeat"] = state.repeat_mode ~= "off",
+    radio = state.radio,
+    ["repeat"] = state.repeat_mode == "one",
     can_like = false,
     liked_ids = empty_array(),
     history = empty_array(),
@@ -410,7 +411,7 @@ function music(req)
     if state.phase == "paused" and state.track then
       start_track(state.track, state.pos)
     elseif state.phase == "idle" then
-      fill_queue()
+      if state.radio then fill_queue() end
       next_track(false)
     end
     return reply(state.track)
@@ -455,12 +456,17 @@ function music(req)
     local mode = trim(args.mode)
     if mode == "" then
       if args.on == false then mode = "off"
-      elseif args.on == true then mode = state.repeat_mode == "one" and "one" or "all"
-      else mode = state.repeat_mode == "off" and "all" or "off" end
+      elseif args.on == true then mode = "one"
+      else mode = state.repeat_mode == "one" and "off" or "one" end
     end
     if mode ~= "off" and mode ~= "one" and mode ~= "all" then error("Неверный режим повтора") end
     state.repeat_mode = mode
     return reply(mode)
+  elseif op == "radio" then
+    local on = args.on
+    if on == nil then on = not state.radio end
+    state.radio = on == true
+    return reply(state.radio)
   elseif op == "shuffle" then
     local on = args.on
     if on == nil then on = not state.shuffle end
@@ -471,6 +477,12 @@ function music(req)
     local from, to = tonumber(args.index), tonumber(args.to)
     if not from or not to or from < 0 or to < 0 or from ~= math.floor(from) or to ~= math.floor(to)
       or from >= #state.queue or to >= #state.queue then error("Неверная позиция очереди") end
+    if type(args.expected) == "string" and state.queue[from + 1].ID ~= args.expected then
+      error("Очередь уже изменилась")
+    end
+    if type(args.target) == "string" and state.queue[to + 1].ID ~= args.target then
+      error("Очередь уже изменилась")
+    end
     local item = table.remove(state.queue, from + 1)
     table.insert(state.queue, to + 1, item)
     return reply(build_snapshot())
@@ -479,12 +491,18 @@ function music(req)
     if not index or index < 0 or index ~= math.floor(index) or index >= #state.queue then
       error("Неверная позиция очереди")
     end
+    if type(args.expected) == "string" and state.queue[index + 1].ID ~= args.expected then
+      error("Очередь уже изменилась")
+    end
     table.remove(state.queue, index + 1)
     return reply(build_snapshot())
   elseif op == "queue_play" then
     local index = tonumber(args.index)
     if not index or index < 0 or index ~= math.floor(index) or index >= #state.queue then
       error("Неверная позиция очереди")
+    end
+    if type(args.expected) == "string" and state.queue[index + 1].ID ~= args.expected then
+      error("Очередь уже изменилась")
     end
     local selected = table.remove(state.queue, index + 1)
     remember_current()
@@ -530,7 +548,7 @@ function command(text)
     return nil
   end
   local ok, err = pcall(function()
-    if #state.queue == 0 then fill_queue() end
+    if #state.queue == 0 and state.radio then fill_queue() end
     next_track(false)
   end)
   if not ok then
