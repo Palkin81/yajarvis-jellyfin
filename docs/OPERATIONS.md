@@ -30,7 +30,7 @@
 | `users` | Показывает ID пользователей; в режимах входа по паролю и Quick Connect предпочтителен User ID из AuthenticationResult. |
 | `quick-connect` | Проверяет `/QuickConnect/Enabled`, создаёт код и запускает опрос подтверждения раз в 5 секунд. |
 
-Режимы в настройке `auth_mode`: `api_key`, `password`, `quick_connect`. Все режимы сводятся к AccessToken. Он и User ID хранятся через `jarvis.store`; пароль в собственное хранилище плагина не копируется. Для Quick Connect код подтверждается в уже авторизованном Jellyfin-клиенте; ожидание ограничено 10 минутами. Запрос `/QuickConnect/Initiate` сначала отправляется POST, с fallback на GET при HTTP 404/405 для совместимости со старыми версиями сервера.
+Режимы в настройке `auth_mode`: `api_key`, `password`, `quick_connect`. Все режимы сводятся к AccessToken. Он и User ID хранятся через `jarvis.store`; пароль в собственное хранилище плагина не копируется. Для Quick Connect код подтверждается в уже авторизованном Jellyfin-клиенте; ожидание ограничено 10 минутами. Запрос `/QuickConnect/Initiate` сначала отправляется POST, с fallback на GET при HTTP 404/405. Для Jellyfin 10.7 при HTTP 400/401 на обмене подтверждённого секрета повторяется запрос с legacy-полем `Token` вместо `Secret`.
 
 ## Статус тестирования
 
