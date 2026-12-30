@@ -7,7 +7,7 @@ use symphonia::{
         codecs::DecoderOptions,
         errors::Error as SymphoniaError,
         formats::FormatOptions,
-        io::{MediaSourceStream, MediaSourceStreamOptions},
+        io::MediaSourceStream,
         meta::MetadataOptions,
         probe::Hint,
     },
@@ -169,7 +169,7 @@ impl JellyfinClient {
 }
 
 pub fn decode_mp3(bytes: Vec<u8>) -> Result<Vec<i16>, String> {
-    let source = MediaSourceStream::new(Box::new(Cursor::new(bytes)), MediaSourceStreamOptions::default());
+    let source = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
     let mut hint = Hint::new();
     hint.with_extension("mp3");
     let probed = get_probe().format(&hint, source, &FormatOptions::default(), &MetadataOptions::default())
