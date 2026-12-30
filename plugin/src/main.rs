@@ -33,6 +33,10 @@ struct Inner {
     paused: AtomicBool,
     volume: AtomicU32,
     auto_fill: AtomicBool,
+    shuffle: AtomicBool,
+    repeat_mode: Mutex<String>,
+    seek_bits: AtomicU64,
+    history: Mutex<VecDeque<Track>>,
     data_dir: PathBuf,
     quick_connect_secret: Mutex<Option<String>>,
     pending_login_username: Mutex<Option<String>>,
@@ -62,7 +66,7 @@ impl Inner {
             "mixed": true,
             "proposal": false,
             "personal_search": false,
-            "repeat": false,
+            "repeat": repeat_mode != "off",
             "cur": cur,
             "pos": pos,
             "dur": p.duration,
@@ -78,6 +82,8 @@ impl Inner {
         let active = state.get("active").and_then(Value::as_bool).unwrap_or(false);
         let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let next: Vec<Value> = queue.iter().take(50).map(Track::to_json).collect();
+        let repeat_mode = self.repeat_mode.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let shuffle = self.shuffle.load(Ordering::Acquire);
         json!({
             "source": "jellyfin",
             "source_name": "Jellyfin",
@@ -94,8 +100,8 @@ impl Inner {
             "queue": queue.len(),
             "wave": false,
             "can_reorder": false,
-            "repeat_mode": "off",
-            "shuffle": false,
+            "repeat_mode": repeat_mode,
+            "shuffle": shuffle,
             "radio": self.auto_fill.load(Ordering::Acquire),
             "repeat": false,
             "can_like": false,
@@ -140,10 +146,48 @@ impl Inner {
         p.error = error;
     }
 
-    fn finish_track(&self) {
-        let mut p = self.playback.lock().unwrap_or_else(|e| e.into_inner());
-        p.pos = p.duration;
-        p.started = None;
+    fn finish_track(&self, track: &Track) {
+        {
+            let mut p = self.playback.lock().unwrap_or_else(|e| e.into_inner());
+            p.pos = p.duration;
+            p.started = None;
+        }
+        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        history.push_back(track.clone());
+        while history.len() > 50 { history.pop_front(); }
+        drop(history);
+        let mode = self.repeat_mode.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if mode == "one" {
+            self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_front(track.clone());
+        } else if mode == "all" {
+            self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(track.clone());
+        }
+    }
+
+    fn record_current(&self) -> Option<Track> {
+        let track = self.playback.lock().unwrap_or_else(|e| e.into_inner()).track.clone();
+        if let Some(track) = track.clone() {
+            let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+            history.push_back(track.clone());
+            while history.len() > 50 { history.pop_front(); }
+        }
+        track
+    }
+
+    fn shuffle_queue(&self) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<Track> = queue.drain(..).collect();
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64).unwrap_or(0x9e3779b97f4a7c15);
+        let mut state = seed.max(1);
+        for i in (1..items.len()).rev() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let j = (state as usize) % (i + 1);
+            items.swap(i, j);
+        }
+        queue.extend(items);
     }
 
     fn set_paused(&self, value: bool) {
@@ -205,6 +249,14 @@ async fn playback_loop(inner: Arc<Inner>, generation: u64) {
                 break;
             }
         };
+        let seek_seconds = f64::from_bits(inner.seek_bits.swap(0.0f64.to_bits(), Ordering::AcqRel)).max(0.0);
+        let start_sample = (seek_seconds * 48_000.0).round() as usize * 2;
+        let pcm = pcm.get(start_sample.min(pcm.len())..).unwrap_or(&[]);
+        {
+            let mut p = inner.playback.lock().unwrap_or_else(|e| e.into_inner());
+            p.pos = seek_seconds;
+            p.started = Some(Instant::now());
+        }
         let mut first = true;
         let mut stream_failed = false;
         let mut last_update = Instant::now();
@@ -248,7 +300,18 @@ async fn playback_loop(inner: Arc<Inner>, generation: u64) {
         }
         if inner.generation.load(Ordering::Acquire) == generation { inner.pcm_end().await; }
         if inner.generation.load(Ordering::Acquire) != generation || stream_failed { break; }
-        inner.finish_track();
+        inner.finish_track(&track);
+        inner.publish().await;
+    }
+    if inner.generation.load(Ordering::Acquire) == generation
+        && !inner.auto_fill.load(Ordering::Acquire)
+        && inner.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    {
+        if let Ok(mut p) = inner.playback.lock() {
+            p.active = false;
+            p.paused = false;
+            p.started = None;
+        }
         inner.publish().await;
     }
 }
@@ -275,6 +338,10 @@ impl JellyfinPlugin {
                 paused: AtomicBool::new(false),
                 volume: AtomicU32::new(1.0f32.to_bits()),
                 auto_fill: AtomicBool::new(true),
+                shuffle: AtomicBool::new(false),
+                repeat_mode: Mutex::new("off".into()),
+                seek_bits: AtomicU64::new(0.0f64.to_bits()),
+                history: Mutex::new(VecDeque::new()),
                 data_dir,
                 quick_connect_secret: Mutex::new(None),
                 pending_login_username: Mutex::new(None),
@@ -379,9 +446,59 @@ impl JellyfinPlugin {
                 Ok(json!({"value": state, "state": state}))
             }
             "next" => {
+                self.inner.record_current();
                 self.inner.start();
                 let state = self.inner.state();
                 Ok(json!({"value": state["cur"], "state": state}))
+            }
+            "prev" => {
+                let current = self.inner.playback.lock().unwrap_or_else(|e| e.into_inner()).track.clone();
+                let previous = self.inner.history.lock().unwrap_or_else(|e| e.into_inner()).pop_back();
+                {
+                    let mut queue = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(track) = current { queue.push_front(track); }
+                    if let Some(track) = previous { queue.push_front(track); }
+                }
+                self.inner.seek_bits.store(0.0f64.to_bits(), Ordering::Release);
+                self.inner.start();
+                let state = self.inner.state();
+                Ok(json!({"value": state["cur"], "state": state}))
+            }
+            "seek" => {
+                let requested = args.get("pos").or_else(|| args.get("position")).and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
+                let current = self.inner.playback.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(track) = current.track {
+                    let target = requested.min(current.duration.max(0.0));
+                    self.inner.queue.lock().unwrap_or_else(|e| e.into_inner()).push_front(track);
+                    self.inner.seek_bits.store(target.to_bits(), Ordering::Release);
+                    self.inner.start();
+                }
+                let state = self.inner.state();
+                Ok(json!({"value": state["pos"], "state": state}))
+            }
+            "shuffle" => {
+                let enabled = args.get("on").or_else(|| args.get("enabled")).and_then(Value::as_bool)
+                    .unwrap_or(!self.inner.shuffle.load(Ordering::Acquire));
+                self.inner.shuffle.store(enabled, Ordering::Release);
+                if enabled { self.inner.shuffle_queue(); }
+                let snapshot = self.inner.snapshot();
+                let state = self.inner.state();
+                Ok(json!({"value": snapshot, "state": state}))
+            }
+            "repeat" => {
+                let requested = args.get("mode").and_then(Value::as_str).map(str::to_owned)
+                    .or_else(|| args.get("on").and_then(Value::as_bool).map(|on| if on { "all".into() } else { "off".into() }))
+                    .unwrap_or_else(|| {
+                        let current = self.inner.repeat_mode.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if current == "off" { "all".into() } else if current == "all" { "one".into() } else { "off".into() }
+                    });
+                if !matches!(requested.as_str(), "off" | "all" | "one") {
+                    return Err("Режим повтора должен быть off, all или one.".into());
+                }
+                *self.inner.repeat_mode.lock().unwrap_or_else(|e| e.into_inner()) = requested;
+                let snapshot = self.inner.snapshot();
+                let state = self.inner.state();
+                Ok(json!({"value": snapshot, "state": state}))
             }
             "volume" => {
                 if let Some(value) = args.get("v").or_else(|| args.get("volume")).and_then(Value::as_f64) {
