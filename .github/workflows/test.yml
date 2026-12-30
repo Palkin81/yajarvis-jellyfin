@@ -47,4 +47,4 @@ jobs:
           MAIN="$(jq -r '.main' plugin.json)"
           rm -f jarvis-plugin.zip
           zip -j jarvis-plugin.zip plugin.json "$MAIN"
-          test "$(unzip -Z1 jarvis-plugin.zip | sort | tr '\n' ' ')" = "plugin.json $MAIN "
+          test "$(unzip -Z1 jarvis-plugin.zip)" = "$(printf '%s\n%s' plugin.json "$MAIN")"
