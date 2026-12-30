@@ -150,7 +150,7 @@ impl JellyfinClient {
 
     pub async fn audio(&self, track: &Track) -> Result<Vec<u8>, String> {
         let url = self.endpoint(&format!(
-            "/Audio/{}/universal?Container=mp3&AudioCodec=mp3&TranscodingContainer=mp3&TranscodingProtocol=http",
+            "/Audio/{}/stream.mp3?audioCodec=mp3",
             track.id
         ))?;
         let response = self.http.get(url)
