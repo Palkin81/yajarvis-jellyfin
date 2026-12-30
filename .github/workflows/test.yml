@@ -1,0 +1,50 @@
+name: Test plugin
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Lua 5.4
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes lua5.4
+
+      - name: Validate manifest
+        run: |
+          jq -e '
+            .kind == "lua" and
+            .api == 1 and
+            (.id | type == "string" and test("^[a-z0-9][a-z0-9-]{1,31}$")) and
+            (.main | type == "string" and length > 0) and
+            (.permissions | type == "array") and
+            (.network_allow | type == "array")
+          ' plugin.json >/dev/null
+          MAIN="$(jq -r '.main' plugin.json)"
+          test -f "$MAIN"
+          test "$(basename "$MAIN")" = "$MAIN"
+
+      - name: Check Lua syntax
+        run: |
+          luac5.4 -p main.lua
+          luac5.4 -p tests/smoke.lua
+
+      - name: Run offline contract tests
+        run: lua5.4 tests/smoke.lua
+
+      - name: Validate plugin package
+        run: |
+          MAIN="$(jq -r '.main' plugin.json)"
+          rm -f jarvis-plugin.zip
+          zip -j jarvis-plugin.zip plugin.json "$MAIN"
+          test "$(unzip -Z1 jarvis-plugin.zip | sort | tr '\n' ' ')" = "plugin.json $MAIN "
