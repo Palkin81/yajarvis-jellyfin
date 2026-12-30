@@ -68,14 +68,17 @@ impl Inner {
 
     fn snapshot(&self) -> Value {
         let state = self.state();
+        let playing = state.get("playing").and_then(Value::as_bool).unwrap_or(false);
+        let paused = state.get("paused").and_then(Value::as_bool).unwrap_or(false);
+        let active = state.get("active").and_then(Value::as_bool).unwrap_or(false);
         let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let next: Vec<Value> = queue.iter().take(50).map(Track::to_json).collect();
         json!({
             "source": "jellyfin",
             "source_name": "Jellyfin",
-            "playing": state["playing"],
-            "paused": state["paused"],
-            "loading": state["active"] && !state["playing"] && !state["paused"],
+            "playing": playing,
+            "paused": paused,
+            "loading": active && !playing && !paused,
             "track": state["cur"],
             "album": state["cur"]["Album"],
             "cover": "",
