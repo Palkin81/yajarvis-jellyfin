@@ -134,6 +134,12 @@ impl Inner {
         p.error = error;
     }
 
+    fn finish_track(&self) {
+        let mut p = self.playback.lock().unwrap_or_else(|e| e.into_inner());
+        p.pos = p.duration;
+        p.started = None;
+    }
+
     fn set_paused(&self, value: bool) {
         self.paused.store(value, Ordering::Release);
         let mut p = self.playback.lock().unwrap_or_else(|e| e.into_inner());
@@ -235,10 +241,7 @@ async fn playback_loop(inner: Arc<Inner>, generation: u64) {
         }
         if inner.generation.load(Ordering::Acquire) == generation { inner.pcm_end().await; }
         if inner.generation.load(Ordering::Acquire) != generation || stream_failed { break; }
-        let mut p = inner.playback.lock().unwrap_or_else(|e| e.into_inner());
-        p.pos = p.duration;
-        p.started = None;
-        drop(p);
+        inner.finish_track();
         inner.publish().await;
     }
 }
