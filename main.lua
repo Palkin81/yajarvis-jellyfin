@@ -461,7 +461,8 @@ local function poll_audio()
   local relative_pos = tonumber(audio_state.pos)
   if relative_pos then state.pos = state.offset + math.max(0, relative_pos) end
   local duration = tonumber(audio_state.dur)
-  if duration and duration > 0 then state.dur = math.max(state.dur, state.offset + duration) end
+  -- Preserve the total duration from Jellyfin; the decoder may report remaining stream time.
+  if state.dur <= 0 and duration and duration > 0 then state.dur = state.offset + duration end
 
   local audio_error = redact_secret(audio_state.error)
   if audio_error ~= "" then
