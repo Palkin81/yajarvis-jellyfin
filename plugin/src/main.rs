@@ -296,8 +296,19 @@ impl JellyfinPlugin {
                 Ok(json!({"value": results, "state": self.inner.state()}))
             }
             "library" => {
-                let playlists = self.inner.client()?.playlists().await?;
-                Ok(json!({"value": {"playlists": playlists, "albums": [], "artists": [], "liked": false}, "state": self.inner.state()}))
+                let client = self.inner.client()?;
+                let playlists = client.playlists().await?;
+                let albums = client.albums().await?;
+                Ok(json!({"value": {
+                    "playlists": playlists,
+                    "albums": albums,
+                    "artists": [],
+                    "liked": false,
+                    "sections": [
+                        {"id": "playlists", "label": "Плейлисты", "kind": "playlist"},
+                        {"id": "albums", "label": "Альбомы", "kind": "playlist"}
+                    ]
+                }, "state": self.inner.state()}))
             }
             "playlist_items" => {
                 let id = args.get("id").and_then(Value::as_str).unwrap_or("");
@@ -309,6 +320,25 @@ impl JellyfinPlugin {
                 let id = args.get("id").and_then(Value::as_str).unwrap_or("");
                 let tracks = self.inner.client()?.playlist_tracks(id).await?;
                 if tracks.is_empty() { return Err("Плейлист Jellyfin пуст.".into()); }
+                {
+                    let mut queue = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    *queue = tracks.into();
+                }
+                self.inner.auto_fill.store(false, Ordering::Release);
+                self.inner.start();
+                let state = self.inner.state();
+                Ok(json!({"value": state["cur"], "state": state}))
+            }
+            "album_items" => {
+                let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                let tracks = self.inner.client()?.album_tracks(id).await?;
+                let items: Vec<Value> = tracks.iter().map(Track::to_json).collect();
+                Ok(json!({"value": {"items": items, "tracks": items, "title": "Альбом Jellyfin"}, "state": self.inner.state()}))
+            }
+            "play_album" => {
+                let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                let tracks = self.inner.client()?.album_tracks(id).await?;
+                if tracks.is_empty() { return Err("В альбоме Jellyfin нет аудиотреков.".into()); }
                 {
                     let mut queue = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
                     *queue = tracks.into();

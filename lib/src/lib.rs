@@ -217,6 +217,49 @@ impl JellyfinClient {
         Ok(tracks)
     }
 
+    pub async fn albums(&self) -> Result<Vec<Value>, String> {
+        let user_id = self.require_user_id()?.to_owned();
+        let mut url = self.endpoint("/Items")?;
+        url.query_pairs_mut()
+            .append_pair("IncludeItemTypes", "MusicAlbum")
+            .append_pair("Recursive", "true")
+            .append_pair("UserId", &user_id)
+            .append_pair("Limit", "200")
+            .append_pair("Fields", "ChildCount,AlbumArtist,PrimaryImageTag,ProductionYear");
+        let data = self.auth_json(self.http.get(url)).await?;
+        let items = data.get("Items").and_then(Value::as_array)
+            .ok_or("Jellyfin не вернул список альбомов.")?;
+        Ok(items.iter().filter_map(|item| {
+            let id = item.get("Id")?.as_str()?;
+            if !Self::valid_item_id(id) { return None; }
+            Some(json!({
+                "ID": id,
+                "Title": item.get("Name").and_then(Value::as_str).unwrap_or("Альбом"),
+                "Author": item.get("AlbumArtist").and_then(Value::as_str)
+                    .or_else(|| item.get("Artists").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str)).unwrap_or(""),
+                "Count": item.get("ChildCount").and_then(Value::as_u64).unwrap_or(0),
+                "Year": item.get("ProductionYear").and_then(Value::as_u64).unwrap_or(0),
+                "source": "jellyfin"
+            }))
+        }).collect())
+    }
+
+    pub async fn album_tracks(&self, album_id: &str) -> Result<Vec<Track>, String> {
+        if !Self::valid_item_id(album_id) { return Err("Некорректный ID альбома Jellyfin.".into()); }
+        let user_id = self.require_user_id()?.to_owned();
+        let mut url = self.endpoint("/Items")?;
+        url.query_pairs_mut()
+            .append_pair("ParentId", album_id)
+            .append_pair("UserId", &user_id)
+            .append_pair("IncludeItemTypes", "Audio")
+            .append_pair("Recursive", "true")
+            .append_pair("SortBy", "ParentIndexNumber,IndexNumber,SortName")
+            .append_pair("SortOrder", "Ascending")
+            .append_pair("Fields", "RunTimeTicks,Artists,Album,AlbumArtist");
+        let data = self.auth_json(self.http.get(url)).await?;
+        Self::parse_tracks(&data)
+    }
+
     pub async fn search(&self, query: &str) -> Result<Value, String> {
         let term = query.trim();
         if term.is_empty() { return Err("Введите запрос для поиска в Jellyfin.".into()); }
