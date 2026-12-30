@@ -196,6 +196,7 @@ audio_state = { playing = true, buffering = false, ended = false, pos = 4, dur =
 plugin.music({ op = "seek", args = { delta = 5 } })
 assert_contains(play_calls[#play_calls].url, "StartTimeTicks=260000000", "relative seek offset")
 assert_equal(play_calls[#play_calls].options.start_sec, 26, "relative seek passes offset to audio engine")
+assert_equal(plugin.music({ op = "snapshot" }).value.dur, 50, "seek preserves Jellyfin track duration")
 plugin.music({ op = "seek", args = { delta = 999, abs = true } })
 assert_contains(play_calls[#play_calls].url, "StartTimeTicks=490000000", "absolute seek clamp")
 assert_equal(play_calls[#play_calls].options.start_sec, 49, "absolute seek passes clamped offset to audio engine")
