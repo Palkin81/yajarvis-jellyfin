@@ -51,6 +51,8 @@ impl Inner {
 
     fn state(&self) -> Value {
         let p = self.playback.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let repeat_mode = self.repeat_mode.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let shuffle = self.shuffle.load(Ordering::Acquire);
         let pos = if p.active && !p.paused {
             p.pos + p.started.map(|s| s.elapsed().as_secs_f64()).unwrap_or(0.0)
         } else { p.pos };
@@ -73,6 +75,7 @@ impl Inner {
             "pos": pos,
             "dur": p.duration,
             "status": status,
+            "shuffle": shuffle,
             "error": p.error
         })
     }
@@ -105,7 +108,7 @@ impl Inner {
             "repeat_mode": repeat_mode,
             "shuffle": shuffle,
             "radio": self.auto_fill.load(Ordering::Acquire),
-            "repeat": false,
+            "repeat": repeat_mode != "off",
             "can_like": false,
             "liked_ids": [],
             "history": [],
