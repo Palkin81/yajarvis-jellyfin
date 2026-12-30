@@ -54,13 +54,46 @@ impl Inner {
             "playing": p.active && !p.paused,
             "active": p.active,
             "paused": p.paused,
+            "mixed": true,
             "proposal": false,
             "personal_search": false,
             "repeat": false,
             "cur": cur,
             "pos": pos,
             "dur": p.duration,
-            "status": status
+            "status": status,
+            "error": p.error
+        })
+    }
+
+    fn snapshot(&self) -> Value {
+        let state = self.state();
+        let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let next: Vec<Value> = queue.iter().take(50).map(Track::to_json).collect();
+        json!({
+            "source": "jellyfin",
+            "source_name": "Jellyfin",
+            "playing": state["playing"],
+            "paused": state["paused"],
+            "loading": state["active"] && !state["playing"] && !state["paused"],
+            "track": state["cur"],
+            "album": state["cur"]["Album"],
+            "cover": "",
+            "link": "",
+            "pos": state["pos"],
+            "dur": state["dur"],
+            "next": next,
+            "queue": queue.len(),
+            "wave": false,
+            "can_reorder": false,
+            "repeat_mode": "off",
+            "shuffle": false,
+            "radio": true,
+            "repeat": false,
+            "can_like": false,
+            "liked_ids": [],
+            "history": [],
+            "error": state["error"]
         })
     }
 
@@ -183,6 +216,10 @@ async fn playback_loop(inner: Arc<Inner>, generation: u64) {
                 break;
             }
             if inner.generation.load(Ordering::Acquire) != generation { break; }
+            let paced = response.as_ref().ok()
+                .and_then(|value| value.get("paced"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             first = false;
             if last_update.elapsed() >= Duration::from_secs(1) {
                 if let Ok(mut p) = inner.playback.lock() {
@@ -191,7 +228,7 @@ async fn playback_loop(inner: Arc<Inner>, generation: u64) {
                 inner.publish().await;
                 last_update = Instant::now();
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if !paced { tokio::time::sleep(Duration::from_millis(50)).await; }
         }
         if inner.generation.load(Ordering::Acquire) == generation { inner.pcm_end().await; }
         if inner.generation.load(Ordering::Acquire) != generation || stream_failed { break; }
