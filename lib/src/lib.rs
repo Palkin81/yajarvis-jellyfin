@@ -353,20 +353,7 @@ impl JellyfinClient {
         }
         let data: Value = response.json().await
             .map_err(|_| "Jellyfin вернул некорректный список аудиотреков.".to_owned())?;
-        let items = data.get("Items").and_then(Value::as_array).ok_or("Jellyfin не вернул список аудиотреков.")?;
-        let tracks: Vec<Track> = items.iter().filter_map(|item| {
-            let id = item.get("Id")?.as_str()?.trim();
-            let title = item.get("Name")?.as_str()?.trim();
-            if id.is_empty() || title.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-                return None;
-            }
-            let artist = item.get("AlbumArtist").and_then(Value::as_str)
-                .or_else(|| item.get("Artists").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str))
-                .unwrap_or("").trim().to_owned();
-            let album = item.get("Album").and_then(Value::as_str).unwrap_or("").trim().to_owned();
-            let duration = item.get("RunTimeTicks").and_then(Value::as_f64).unwrap_or(0.0) / 10_000_000.0;
-            Some(Track { id: id.to_owned(), title: title.to_owned(), artist, album, duration })
-        }).collect();
+        let tracks = Self::parse_tracks(&data)?;
         if tracks.is_empty() { return Err("В медиатеке Jellyfin не найдены аудиотреки.".into()); }
         Ok(tracks)
     }
