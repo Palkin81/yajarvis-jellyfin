@@ -1,0 +1,229 @@
+use reqwest::{Client, header::{AUTHORIZATION, HeaderValue}};
+use serde_json::{Map, Value, json};
+use std::io::Cursor;
+use symphonia::{
+    core::{
+        audio::SampleBuffer,
+        codecs::DecoderOptions,
+        errors::Error as SymphoniaError,
+        formats::FormatOptions,
+        io::{MediaSourceStream, MediaSourceStreamOptions},
+        meta::MetadataOptions,
+        probe::Hint,
+    },
+    default::{get_codecs, get_probe},
+};
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub url: String,
+    pub api_key: String,
+}
+
+impl Config {
+    pub fn from_settings(settings: &Map<String, Value>) -> Self {
+        Self {
+            url: settings.get("url").and_then(Value::as_str).unwrap_or("").trim().trim_end_matches('/').to_owned(),
+            api_key: settings.get("api_key").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<String, String> {
+        if self.api_key.is_empty() {
+            return Err("Укажите API-ключ Jellyfin в настройках плагина.".into());
+        }
+        let parsed = url::Url::parse(&self.url).map_err(|_| "Укажите корректный адрес Jellyfin (http или https).")?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err("Адрес Jellyfin должен использовать http/https и содержать домен или IP.".into());
+        }
+        Ok(self.url.trim_end_matches('/').to_owned())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Track {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: f64,
+}
+
+impl Track {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "ID": self.id,
+            "Title": self.title,
+            "Author": self.artist,
+            "Album": self.album,
+            "Duration": self.duration,
+            "Dur": self.duration,
+            "source": "jellyfin"
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct JellyfinClient {
+    http: Client,
+    config: Config,
+}
+
+impl JellyfinClient {
+    pub fn new(config: Config) -> Result<Self, String> {
+        config.validate()?;
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .map_err(|_| "Не удалось создать HTTP-клиент Jellyfin.".to_owned())?;
+        Ok(Self { http, config })
+    }
+
+    fn endpoint(&self, path: &str) -> Result<url::Url, String> {
+        let base = self.config.validate()?;
+        url::Url::parse(&format!("{base}{path}"))
+            .map_err(|_| "Некорректный адрес запроса Jellyfin.".to_owned())
+    }
+
+    fn authorization(&self) -> Result<HeaderValue, String> {
+        HeaderValue::from_str(&format!("MediaBrowser Token=\"{}\"", self.config.api_key))
+            .map_err(|_| "API-ключ Jellyfin содержит недопустимые символы.".to_owned())
+    }
+
+    pub async fn check(&self) -> Result<String, String> {
+        let response = self.http.get(self.endpoint("/System/Info")?)
+            .header(AUTHORIZATION, self.authorization()?)
+            .header("Accept", "application/json")
+            .send().await.map_err(|_| "Не удалось подключиться к Jellyfin.".to_owned())?;
+        if !response.status().is_success() {
+            return Err(format!("Jellyfin вернул HTTP {}.", response.status().as_u16()));
+        }
+        let data: Value = response.json().await
+            .map_err(|_| "Jellyfin вернул некорректный JSON.".to_owned())?;
+        let name = data.get("ServerName").and_then(Value::as_str).unwrap_or("").trim();
+        if name.is_empty() { Ok("Связь с Jellyfin установлена.".into()) }
+        else { Ok(format!("Связь с Jellyfin установлена: {name}.")) }
+    }
+
+    pub async fn random_tracks(&self) -> Result<Vec<Track>, String> {
+        let url = self.endpoint("/Items")?;
+        let response = self.http.get(url)
+            .query(&[
+                ("IncludeItemTypes", "Audio"),
+                ("Recursive", "true"),
+                ("Limit", "50"),
+                ("SortBy", "Random"),
+                ("Fields", "RunTimeTicks,Artists,Album,AlbumArtist"),
+            ])
+            .header(AUTHORIZATION, self.authorization()?)
+            .header("Accept", "application/json")
+            .send().await.map_err(|_| "Не удалось получить аудиомедиатеку Jellyfin.".to_owned())?;
+        if !response.status().is_success() {
+            return Err(format!("Jellyfin вернул HTTP {} при загрузке медиатеки.", response.status().as_u16()));
+        }
+        let data: Value = response.json().await
+            .map_err(|_| "Jellyfin вернул некорректный список аудиотреков.".to_owned())?;
+        let items = data.get("Items").and_then(Value::as_array).ok_or("Jellyfin не вернул список аудиотреков.")?;
+        let tracks: Vec<Track> = items.iter().filter_map(|item| {
+            let id = item.get("Id")?.as_str()?.trim();
+            let title = item.get("Name")?.as_str()?.trim();
+            if id.is_empty() || title.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                return None;
+            }
+            let artist = item.get("AlbumArtist").and_then(Value::as_str)
+                .or_else(|| item.get("Artists").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str))
+                .unwrap_or("").trim().to_owned();
+            let album = item.get("Album").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+            let duration = item.get("RunTimeTicks").and_then(Value::as_f64).unwrap_or(0.0) / 10_000_000.0;
+            Some(Track { id: id.to_owned(), title: title.to_owned(), artist, album, duration })
+        }).collect();
+        if tracks.is_empty() { return Err("В медиатеке Jellyfin не найдены аудиотреки.".into()); }
+        Ok(tracks)
+    }
+
+    pub async fn audio(&self, track: &Track) -> Result<Vec<u8>, String> {
+        let url = self.endpoint(&format!(
+            "/Audio/{}/universal?Container=mp3&AudioCodec=mp3&TranscodingContainer=mp3&TranscodingProtocol=http",
+            track.id
+        ))?;
+        let response = self.http.get(url)
+            .header(AUTHORIZATION, self.authorization()?)
+            .header("Accept", "audio/mpeg")
+            .send().await.map_err(|_| "Не удалось загрузить аудиопоток Jellyfin.".to_owned())?;
+        if !response.status().is_success() {
+            return Err(format!("Jellyfin вернул HTTP {} при загрузке аудиопотока.", response.status().as_u16()));
+        }
+        let bytes = response.bytes().await.map_err(|_| "Не удалось прочитать аудиопоток Jellyfin.".to_owned())?;
+        if bytes.is_empty() || bytes.len() > 128 * 1024 * 1024 {
+            return Err("Аудиопоток пуст или превышает допустимый размер.".into());
+        }
+        Ok(bytes.to_vec())
+    }
+}
+
+pub fn decode_mp3(bytes: Vec<u8>) -> Result<Vec<i16>, String> {
+    let source = MediaSourceStream::new(Box::new(Cursor::new(bytes)), MediaSourceStreamOptions::default());
+    let mut hint = Hint::new();
+    hint.with_extension("mp3");
+    let probed = get_probe().format(&hint, source, &FormatOptions::default(), &MetadataOptions::default())
+        .map_err(|_| "Не удалось распознать аудиоформат Jellyfin.".to_owned())?;
+    let mut format = probed.format;
+    let track = format.default_track().ok_or("В аудиопотоке Jellyfin нет дорожки.")?;
+    let track_id = track.id;
+    let mut decoder = get_codecs().make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|_| "Не удалось создать декодер MP3.".to_owned())?;
+    let mut stereo = Vec::<i16>::new();
+    let mut sample_rate = 0u32;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(_)) => break,
+            Err(SymphoniaError::ResetRequired) => return Err("Формат аудиопотока неожиданно изменился.".into()),
+            Err(_) => break,
+        };
+        if packet.track_id() != track_id { continue; }
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(_) => break,
+        };
+        sample_rate = decoded.spec().rate;
+        let channels = decoded.spec().channels.count().max(1);
+        let mut samples = SampleBuffer::<i16>::new(decoded.capacity() as u64, *decoded.spec());
+        samples.copy_interleaved_ref(decoded);
+        for frame in samples.samples().chunks(channels) {
+            let left = frame.first().copied().unwrap_or(0);
+            let right = frame.get(1).copied().unwrap_or(left);
+            stereo.push(left);
+            stereo.push(right);
+        }
+    }
+    if stereo.is_empty() || sample_rate == 0 { return Err("Декодер не получил аудиоданные.".into()); }
+    Ok(resample_stereo(&stereo, sample_rate, 48_000))
+}
+
+fn resample_stereo(input: &[i16], source_rate: u32, target_rate: u32) -> Vec<i16> {
+    if source_rate == target_rate { return input.to_vec(); }
+    let frames = input.len() / 2;
+    if frames < 2 { return input.to_vec(); }
+    let output_frames = (frames as u64 * target_rate as u64 / source_rate as u64) as usize;
+    let mut output = Vec::with_capacity(output_frames * 2);
+    for out_frame in 0..output_frames {
+        let source_pos = out_frame as f64 * source_rate as f64 / target_rate as f64;
+        let base = (source_pos.floor() as usize).min(frames - 2);
+        let frac = (source_pos - base as f64).clamp(0.0, 1.0);
+        for channel in 0..2 {
+            let a = input[base * 2 + channel] as f64;
+            let b = input[(base + 1) * 2 + channel] as f64;
+            output.push((a + (b - a) * frac).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
+        }
+    }
+    output
+}
