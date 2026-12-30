@@ -21,6 +21,8 @@ local play_calls = {}
 local timer_callback
 local timer_interval
 local timer_cancelled = false
+local log_messages = {}
+local fail_next_audio_play = false
 local audio_generation = 0
 local audio_state = { playing = false, buffering = false, ended = false, pos = 0, dur = 0, error = "", generation = 0 }
 
@@ -56,6 +58,10 @@ jarvis = {
   },
   audio = {
     play = function(url, options)
+      if fail_next_audio_play then
+        fail_next_audio_play = false
+        error("decoder failed for " .. url)
+      end
       audio_generation = audio_generation + 1
       play_calls[#play_calls + 1] = { url = url, options = options }
       audio_state = {
@@ -84,7 +90,7 @@ jarvis = {
     end,
   },
   norm = function(value) return tostring(value or ""):lower() end,
-  log = function() end,
+  log = function(message) log_messages[#log_messages + 1] = tostring(message) end,
 }
 
 local plugin = dofile("main.lua")
@@ -130,12 +136,21 @@ assert_equal(#play_calls, 2, "next track after ended")
 assert_contains(play_calls[2].url, "/Audio/track-2/stream.mp3", "next stream")
 print("PASS: ended from audio.state advances queue")
 
+local count_before_pos_end = #play_calls
+audio_state = { playing = true, buffering = false, ended = false, pos = 39, dur = 40, error = "", generation = audio_generation }
+timer_callback()
+assert_equal(#play_calls, count_before_pos_end + 1, "position threshold advances without ended")
+local count_after_pos_end = #play_calls
+timer_callback()
+assert_equal(#play_calls, count_after_pos_end, "one transition only for a track")
+print("PASS: pos >= dur - 1 advances once even when ended is false")
+
 audio_state = { playing = true, buffering = false, ended = false, pos = 17, dur = 40, error = "", generation = audio_generation }
 plugin.music({ op = "pause" })
 assert_equal(plugin.music({ op = "state" }).state.pos, 17, "pause position")
 plugin.music({ op = "resume" })
-assert_equal(#play_calls, 3, "resume starts a fresh stream")
-assert_contains(play_calls[3].url, "StartTimeTicks=170000000", "resume stream offset")
+assert_equal(#play_calls, 4, "resume starts a fresh stream")
+assert_contains(play_calls[4].url, "StartTimeTicks=170000000", "resume stream offset")
 audio_state = { playing = true, buffering = false, ended = false, pos = 3, dur = 23, error = "", generation = audio_generation }
 timer_callback()
 assert_equal(plugin.music({ op = "state" }).state.pos, 20, "offset plus decoder position")
@@ -151,6 +166,32 @@ end
 assert_equal(plugin.music({ op = "state" }).state.active, false, "three errors stop playback")
 assert_contains(plugin.music({ op = "state" }).state.status, "трёх ошибок", "three-error stop message")
 print("PASS: three consecutive audio errors stop playback")
+
+-- Restart after the three-error stop, then inject a decoder error containing the stream URL.
+plugin.music({ op = "play" })
+audio_state = {
+  playing = false, buffering = false, ended = false, pos = 0, dur = 30,
+  error = "stream failed: " .. play_calls[#play_calls].url,
+  generation = audio_generation,
+}
+timer_callback()
+assert_true(#log_messages > 0, "audio error should be logged")
+local last_log = log_messages[#log_messages]
+assert_true(not last_log:find("test-key", 1, true), "raw API key leaked into log")
+assert_contains(last_log, "ApiKey=***", "masked ApiKey in log")
+assert_true(not plugin.music({ op = "state" }).state.status:find("test-key", 1, true), "raw API key leaked into state message")
+print("PASS: URL-bearing decoder errors redact ApiKey in logs and state")
+
+-- A play() failure may itself include the stream URL.
+fail_next_audio_play = true
+local ok_play, play_error = pcall(plugin.music, { op = "next" })
+assert_true(not ok_play, "injected play failure should be returned")
+assert_true(not tostring(play_error):find("test-key", 1, true), "raw API key leaked from play error")
+assert_contains(tostring(play_error), "ApiKey=***", "masked ApiKey in play error")
+local failed_state = plugin.music({ op = "state" }).state
+assert_true(not failed_state.status:find("test-key", 1, true), "raw API key leaked into failed state")
+assert_contains(failed_state.status, "ApiKey=***", "masked ApiKey in failed state")
+print("PASS: audio.play URL errors are redacted in return value and state")
 
 plugin.stop()
 assert_true(timer_cancelled, "poll timer cancelled on stop")

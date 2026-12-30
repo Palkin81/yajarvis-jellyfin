@@ -8,6 +8,7 @@ local state = {
   dur = 0,
   offset = 0,
   audio_generation = nil,
+  transitioned = false,
   poll_timer = nil,
   consecutive_errors = 0,
   error = "",
@@ -25,6 +26,25 @@ end
 
 local function base_url()
   return trim(cfg.url):gsub("/+$", "")
+end
+
+local function redact_secret(value)
+  local message = tostring(value or "")
+  if cfg.api_key ~= "" then
+    local escaped = cfg.api_key:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+    message = message:gsub(escaped, "***")
+    local encoded = encode(cfg.api_key)
+    if encoded ~= cfg.api_key then
+      local encoded_pattern = encoded:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+      message = message:gsub(encoded_pattern, "***")
+    end
+  end
+  message = message:gsub("([Aa][Pp][Ii][Kk][Ee][Yy]=)[^&%s\"']+", "%1***")
+  return message
+end
+
+local function log_safe(message)
+  jarvis.log(redact_secret(message))
 end
 
 local function empty_array()
@@ -59,7 +79,7 @@ local function request(path)
     },
     timeout_ms = 10000,
   })
-  if not ok then error("Ошибка запроса Jellyfin: " .. tostring(response)) end
+  if not ok then error("Ошибка запроса Jellyfin: " .. redact_secret(response)) end
   if type(response) ~= "table" or not response.ok then
     local status = type(response) == "table" and response.status or "нет ответа"
     error("Jellyfin вернул HTTP " .. tostring(status))
@@ -148,14 +168,15 @@ local function start_track(track, offset)
   state.dur = tonumber(track.Duration) or 0
   state.phase = "buffering"
   state.error = ""
+  state.transitioned = false
 
   local ok, result = pcall(jarvis.audio.play, stream_url(track, offset), {
     duration = math.max(0, state.dur - offset),
   })
   if not ok then
     state.phase = "idle"
-    state.error = tostring(result)
-    error(result)
+    state.error = redact_secret(result)
+    error(state.error)
   end
   if type(result) == "table" then
     state.audio_generation = tonumber(result.generation)
@@ -256,9 +277,9 @@ local function reply(value)
 end
 
 local function handle_audio_error(message)
-  state.error = trim(message) ~= "" and trim(message) or "Ошибка воспроизведения"
+  state.error = redact_secret(trim(message) ~= "" and trim(message) or "Ошибка воспроизведения")
   state.consecutive_errors = state.consecutive_errors + 1
-  jarvis.log("Jellyfin: " .. state.error)
+  log_safe("Jellyfin: " .. state.error)
   if state.consecutive_errors >= 3 then
     state.queue = {}
     reset_playback()
@@ -268,7 +289,7 @@ local function handle_audio_error(message)
   local ok, err = pcall(next_track, true)
   if not ok then
     reset_playback()
-    state.error = tostring(err)
+    state.error = redact_secret(err)
   end
 end
 
@@ -284,25 +305,28 @@ local function poll_audio()
   if state.audio_generation ~= nil and tonumber(audio_state.generation) ~= state.audio_generation then
     return
   end
+  if state.transitioned then return end
 
   local relative_pos = tonumber(audio_state.pos)
   if relative_pos then state.pos = state.offset + math.max(0, relative_pos) end
   local duration = tonumber(audio_state.dur)
   if duration and duration > 0 then state.dur = math.max(state.dur, state.offset + duration) end
 
-  local audio_error = trim(audio_state.error)
+  local audio_error = redact_secret(audio_state.error)
   if audio_error ~= "" then
+    state.transitioned = true
     handle_audio_error(audio_error)
-  elseif audio_state.playing or audio_state.buffering then
-    state.phase = audio_state.buffering and "buffering" or "playing"
-    state.consecutive_errors = 0
-  elseif audio_state.ended then
+  elseif audio_state.ended == true or (state.dur > 0 and state.pos >= state.dur - 1) then
+    state.transitioned = true
     state.consecutive_errors = 0
     local ok_next, err = pcall(next_track, true)
     if not ok_next then
       reset_playback()
-      state.error = tostring(err)
+      state.error = redact_secret(err)
     end
+  elseif audio_state.playing or audio_state.buffering then
+    state.phase = audio_state.buffering and "buffering" or "playing"
+    state.consecutive_errors = 0
   end
 end
 
@@ -310,8 +334,8 @@ local function on_tick()
   local ok, err = pcall(poll_audio)
   if not ok then
     reset_playback()
-    state.error = tostring(err)
-    jarvis.log("Jellyfin: " .. state.error)
+    state.error = redact_secret(err)
+    log_safe("Jellyfin: " .. state.error)
   end
 end
 
@@ -396,7 +420,7 @@ function command(text)
   end)
   if not ok then
     reset_playback()
-    state.error = tostring(err)
+    state.error = redact_secret(err)
     return "Не удалось запустить радио Jellyfin: " .. state.error
   end
   return "Включаю радио из медиатеки Jellyfin."
