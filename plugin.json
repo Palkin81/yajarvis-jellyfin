@@ -1,0 +1,39 @@
+{
+  "id": "jellyfin",
+  "name": "Jellyfin",
+  "version": "0.1.0",
+  "description": "Радио из случайных треков всей медиатеки Jellyfin.",
+  "author": "Palkin81",
+  "homepage": "https://github.com/Palkin81/yajarvis-jellyfin",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "provides": ["music", "commands"],
+  "permissions": ["network", "commands", "timers"],
+  "network_allow": [
+    "192.168.0.0/16",
+    "10.0.0.0/8",
+    "172.16.0.0/12"
+  ],
+  "min_core": "0.11.0",
+  "settings": [
+    {
+      "key": "url",
+      "label": "Адрес Jellyfin",
+      "type": "text",
+      "required": true
+    },
+    {
+      "key": "api_key",
+      "label": "API-ключ Jellyfin",
+      "type": "password",
+      "required": true
+    }
+  ],
+  "actions": [
+    {
+      "id": "check",
+      "label": "Проверить связь"
+    }
+  ]
+}
