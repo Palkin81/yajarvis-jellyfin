@@ -11,10 +11,19 @@
   "api": 2,
   "min_core": "0.11.8",
   "category": "media",
-  "types": ["music"],
+  "types": [
+    "music"
+  ],
   "icon": "radio",
-  "provides": ["music", "commands"],
-  "permissions": ["network", "music.pcm", "commands"],
+  "provides": [
+    "music",
+    "commands"
+  ],
+  "permissions": [
+    "network",
+    "music.pcm",
+    "commands"
+  ],
   "command_prefixes": [
     "включи джеллифин",
     "включи радио из медиатеки"
@@ -31,10 +40,29 @@
       "key": "api_key",
       "label": "API-ключ Jellyfin",
       "type": "password",
-      "required": true
+      "required": false
     }
   ],
   "actions": [
-    { "id": "check", "label": "Проверить связь" }
+    {
+      "id": "check",
+      "label": "Проверить связь"
+    },
+    {
+      "id": "quick-connect-start",
+      "label": "Подключить через Quick Connect"
+    },
+    {
+      "id": "quick-connect-poll",
+      "label": "Проверить статус Quick Connect"
+    },
+    {
+      "id": "login",
+      "label": "Войти по имени и паролю"
+    },
+    {
+      "id": "logout",
+      "label": "Выйти из Jellyfin"
+    }
   ]
 }

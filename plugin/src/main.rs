@@ -5,6 +5,7 @@ use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
+use std::path::PathBuf;
 
 #[derive(Clone)]
 struct Playback {
@@ -31,6 +32,9 @@ struct Inner {
     generation: AtomicU64,
     paused: AtomicBool,
     volume: AtomicU32,
+    data_dir: PathBuf,
+    quick_connect_secret: Mutex<Option<String>>,
+    pending_login_username: Mutex<Option<String>>,
 }
 
 impl Inner {
@@ -250,15 +254,26 @@ struct JellyfinPlugin { inner: Arc<Inner> }
 
 impl JellyfinPlugin {
     fn new(settings: &Map<String, Value>, host: HostLink) -> Self {
+        let data_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut config = Config::from_settings(settings);
+        if let Ok(bytes) = std::fs::read(data_dir.join("auth.json")) {
+            if let Ok(saved) = serde_json::from_slice::<Value>(&bytes) {
+                config.access_token = saved.get("access_token").and_then(Value::as_str).unwrap_or("").to_owned();
+                config.user_id = saved.get("user_id").and_then(Value::as_str).unwrap_or("").to_owned();
+            }
+        }
         Self {
             inner: Arc::new(Inner {
-                config: RwLock::new(Config::from_settings(settings)),
+                config: RwLock::new(config),
                 host,
                 queue: Mutex::new(VecDeque::new()),
                 playback: Mutex::new(Playback::default()),
                 generation: AtomicU64::new(0),
                 paused: AtomicBool::new(false),
                 volume: AtomicU32::new(1.0f32.to_bits()),
+                data_dir,
+                quick_connect_secret: Mutex::new(None),
+                pending_login_username: Mutex::new(None),
             })
         }
     }
@@ -328,19 +343,95 @@ impl JellyfinPlugin {
         json!({"status": "handled", "answer": "Включаю радио из медиатеки Jellyfin."})
     }
 
-    async fn panel_action(&self, params: Value) -> Result<Value, String> {
-        if params.get("action").and_then(Value::as_str) != Some("check") {
-            return Err("Неизвестное действие панели.".into());
+    fn save_session(&self, token: String, user_id: String) -> Result<(), String> {
+        let data = json!({"access_token": token, "user_id": user_id});
+        let path = self.inner.data_dir.join("auth.json");
+        let temp = self.inner.data_dir.join("auth.json.tmp");
+        let bytes = serde_json::to_vec(&data).map_err(|_| "Не удалось сохранить авторизацию Jellyfin.".to_owned())?;
+        std::fs::write(&temp, bytes).map_err(|_| "Не удалось сохранить авторизацию Jellyfin.".to_owned())?;
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
         }
-        let client = self.inner.client()?;
-        let message = client.check().await?;
-        Ok(json!({"message": message}))
+        std::fs::rename(&temp, &path).map_err(|_| "Не удалось сохранить авторизацию Jellyfin.".to_owned())?;
+        if let Ok(mut config) = self.inner.config.write() {
+            config.access_token = token;
+            config.user_id = user_id;
+        }
+        Ok(())
+    }
+
+    fn clear_session(&self) -> Result<(), String> {
+        let path = self.inner.data_dir.join("auth.json");
+        if path.exists() { std::fs::remove_file(path).map_err(|_| "Не удалось удалить авторизацию Jellyfin.".to_owned())?; }
+        if let Ok(mut config) = self.inner.config.write() {
+            config.access_token.clear();
+            config.user_id.clear();
+        }
+        Ok(())
+    }
+
+    async fn panel_action(&self, params: Value) -> Result<Value, String> {
+        let action = params.get("action").and_then(Value::as_str).unwrap_or("");
+        let step = params.get("step").and_then(Value::as_str).unwrap_or("");
+        let value = params.get("value").and_then(Value::as_str).unwrap_or("");
+        match action {
+            "check" => {
+                let message = self.inner.client()?.check().await?;
+                Ok(json!({"message": message}))
+            }
+            "quick-connect-start" => {
+                let (secret, code) = self.inner.client()?.quick_connect_initiate().await?;
+                *self.inner.quick_connect_secret.lock().unwrap_or_else(|e| e.into_inner()) = Some(secret);
+                Ok(json!({"message": format!("Код Quick Connect: {code}. Подтвердите его в Jellyfin, затем нажмите «Проверить статус».")}))
+            }
+            "quick-connect-poll" => {
+                let secret = self.inner.quick_connect_secret.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                    .ok_or("Сначала запустите Quick Connect.")?;
+                let client = self.inner.client()?;
+                if !client.quick_connect_status(&secret).await? {
+                    return Ok(json!({"message": "Quick Connect ещё не подтверждён."}));
+                }
+                let (token, user_id) = client.authenticate_quick_connect(&secret).await?;
+                self.save_session(token, user_id)?;
+                *self.inner.quick_connect_secret.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                Ok(json!({"message": "Jellyfin подключён через Quick Connect."}))
+            }
+            "login" if step.is_empty() => {
+                Ok(json!({"prompt": {"step": "username", "type": "text", "label": "Имя пользователя Jellyfin"}}))
+            }
+            "login" if step == "username" => {
+                if value.trim().is_empty() { return Err("Укажите имя пользователя Jellyfin.".into()); }
+                *self.inner.pending_login_username.lock().unwrap_or_else(|e| e.into_inner()) = Some(value.trim().to_owned());
+                Ok(json!({"prompt": {"step": "password", "type": "password", "label": "Пароль Jellyfin"}}))
+            }
+            "login" if step == "password" => {
+                let username = self.inner.pending_login_username.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    .ok_or("Сначала укажите имя пользователя Jellyfin.")?;
+                if value.is_empty() { return Err("Укажите пароль Jellyfin.".into()); }
+                let result = self.inner.client()?.authenticate_by_name(&username, value).await;
+                if value.len() > 0 { /* пароль не сохраняется и не включается в результат */ }
+                let (token, user_id) = result?;
+                self.save_session(token, user_id)?;
+                Ok(json!({"message": "Вход в Jellyfin выполнен."}))
+            }
+            "logout" => {
+                self.clear_session()?;
+                Ok(json!({"message": "Авторизация Jellyfin удалена."}))
+            }
+            _ => Err("Неизвестное действие панели.".into()),
+        }
     }
 }
 
 impl Plugin for JellyfinPlugin {
     fn configure(&self, settings: Map<String, Value>) {
-        *self.inner.config.write().unwrap_or_else(|e| e.into_inner()) = Config::from_settings(&settings);
+        let mut updated = Config::from_settings(&settings);
+        if let Ok(current) = self.inner.config.read() {
+            updated.access_token = current.access_token.clone();
+            updated.user_id = current.user_id.clone();
+        }
+        *self.inner.config.write().unwrap_or_else(|e| e.into_inner()) = updated;
         self.inner.cancel();
         self.inner.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }

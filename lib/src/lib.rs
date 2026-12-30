@@ -18,6 +18,8 @@ use symphonia::{
 pub struct Config {
     pub url: String,
     pub api_key: String,
+    pub access_token: String,
+    pub user_id: String,
 }
 
 impl Config {
@@ -25,6 +27,8 @@ impl Config {
         Self {
             url: settings.get("url").and_then(Value::as_str).unwrap_or("").trim().trim_end_matches('/').to_owned(),
             api_key: settings.get("api_key").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
+            access_token: String::new(),
+            user_id: String::new(),
         }
     }
 
@@ -93,8 +97,83 @@ impl JellyfinClient {
     }
 
     fn authorization(&self) -> Result<HeaderValue, String> {
-        HeaderValue::from_str(&format!("MediaBrowser Token=\"{}\"", self.config.api_key))
-            .map_err(|_| "API-ключ Jellyfin содержит недопустимые символы.".to_owned())
+        let token = if self.config.access_token.is_empty() {
+            &self.config.api_key
+        } else {
+            &self.config.access_token
+        };
+        HeaderValue::from_str(&format!("MediaBrowser Token=\"{}\" ", token).trim_end())
+            .map_err(|_| "Данные авторизации Jellyfin содержат недопустимые символы.".to_owned())
+    }
+
+    async fn auth_json(&self, request: reqwest::RequestBuilder) -> Result<Value, String> {
+        let response = request
+            .header(AUTHORIZATION, self.authorization()?)
+            .header("Accept", "application/json")
+            .send().await.map_err(|_| "Не удалось связаться с сервером Jellyfin.".to_owned())?;
+        if !response.status().is_success() {
+            return Err(format!("Jellyfin вернул HTTP {}.", response.status().as_u16()));
+        }
+        response.json().await.map_err(|_| "Jellyfin вернул некорректный JSON.".to_owned())
+    }
+
+    fn session_from_json(data: &Value) -> Result<(String, String), String> {
+        let token = data.get("AccessToken").and_then(Value::as_str).unwrap_or("").trim();
+        let user_id = data.get("User").and_then(|u| u.get("Id")).and_then(Value::as_str).unwrap_or("").trim();
+        if token.is_empty() || user_id.is_empty() {
+            return Err("Jellyfin не вернул данные авторизации пользователя.".into());
+        }
+        Ok((token.to_owned(), user_id.to_owned()))
+    }
+
+    pub async fn quick_connect_initiate(&self) -> Result<(String, String), String> {
+        let url = self.endpoint("/QuickConnect/Initiate")?;
+        let mut response = self.http.post(url.clone())
+            .header(AUTHORIZATION, self.authorization()?)
+            .header("Accept", "application/json")
+            .send().await.map_err(|_| "Не удалось начать Quick Connect в Jellyfin.".to_owned())?;
+        if response.status().as_u16() == 404 || response.status().as_u16() == 405 {
+            response = self.http.get(url)
+                .header(AUTHORIZATION, self.authorization()?)
+                .header("Accept", "application/json")
+                .send().await.map_err(|_| "Не удалось начать Quick Connect в Jellyfin.".to_owned())?;
+        }
+        if !response.status().is_success() {
+            return Err(format!("Jellyfin вернул HTTP {} при запуске Quick Connect.", response.status().as_u16()));
+        }
+        let data: Value = response.json().await.map_err(|_| "Jellyfin вернул некорректный ответ Quick Connect.".to_owned())?;
+        let secret = data.get("Secret").and_then(Value::as_str).unwrap_or("").trim();
+        let code = data.get("Code").and_then(Value::as_str).unwrap_or("").trim();
+        if secret.is_empty() || code.is_empty() {
+            return Err("Jellyfin не вернул код Quick Connect.".into());
+        }
+        Ok((secret.to_owned(), code.to_owned()))
+    }
+
+    pub async fn quick_connect_status(&self, secret: &str) -> Result<bool, String> {
+        let mut url = self.endpoint("/QuickConnect/Connect")?;
+        url.query_pairs_mut().append_pair("secret", secret);
+        let data = self.auth_json(self.http.get(url)).await?;
+        Ok(data.get("Authenticated").and_then(Value::as_bool).unwrap_or(false))
+    }
+
+    pub async fn authenticate_quick_connect(&self, secret: &str) -> Result<(String, String), String> {
+        let url = self.endpoint("/Users/AuthenticateWithQuickConnect")?;
+        let data = self.auth_json(self.http.post(url).json(&json!({"Secret": secret}))).await?;
+        Self::session_from_json(&data)
+    }
+
+    pub async fn authenticate_by_name(&self, username: &str, password: &str) -> Result<(String, String), String> {
+        let url = self.endpoint("/Users/AuthenticateByName")?;
+        let data = self.auth_json(self.http.post(url).json(&json!({"Username": username, "Pw": password}))).await?;
+        Self::session_from_json(&data)
+    }
+
+    pub fn with_session(&self, token: String, user_id: String) -> Self {
+        let mut config = self.config.clone();
+        config.access_token = token;
+        config.user_id = user_id;
+        Self { http: self.http.clone(), config }
     }
 
     pub async fn check(&self) -> Result<String, String> {
