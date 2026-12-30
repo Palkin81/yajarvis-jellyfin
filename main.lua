@@ -51,10 +51,12 @@ local function parse_items(data)
   if type(data.Items) ~= "table" then return out end
   for _, item in ipairs(data.Items) do
     if type(item) == "table" and trim(item.Id) ~= "" then
+      local artists = type(item.Artists) == "table" and item.Artists or {}
+      local artist = type(artists[1]) == "table" and artists[1].Name or item.AlbumArtist
       out[#out + 1] = {
         ID = tostring(item.Id),
         Title = trim(item.Name) ~= "" and trim(item.Name) or "Без названия",
-        Author = trim(item.Artists and item.Artists[1] or item.AlbumArtist),
+        Author = trim(artist),
         Album = trim(item.Album),
         Duration = duration_of(item)
       }
