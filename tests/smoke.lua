@@ -1,5 +1,5 @@
 -- Offline contract tests for the Jellyfin YaJarvis plugin.
--- Run with: lua tests/smoke.lua
+-- Run from ~/yajarvis-test/source with: ../.tools/lua/bin/lua tests/smoke.lua
 
 local function assert_equal(actual, expected, message)
   if actual ~= expected then
