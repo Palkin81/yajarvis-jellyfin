@@ -40,6 +40,22 @@ jarvis = {
     fetch_calls[#fetch_calls + 1] = { url = url, options = options }
     if url:find("/System/Info", 1, true) then
       return { ok = true, status = 200, body = "system-info" }
+    elseif url:match("/Users$") then
+      return { ok = true, status = 200, body = "users" }
+    elseif url:find("/Playlists/playlist%-1/Items", 1) then
+      return { ok = true, status = 200, body = "playlist-items" }
+    elseif url:find("ParentId=album%-1") then
+      return { ok = true, status = 200, body = "album-items" }
+    elseif url:find("ArtistIds=artist%-1") then
+      return { ok = true, status = 200, body = "artist-items" }
+    elseif url:find("Filters=IsFavorite", 1, true) then
+      return { ok = true, status = 200, body = "liked-items" }
+    elseif url:find("IncludeItemTypes=Playlist", 1, true) then
+      return { ok = true, status = 200, body = "playlists" }
+    elseif url:find("IncludeItemTypes=MusicAlbum", 1, true) then
+      return { ok = true, status = 200, body = "albums" }
+    elseif url:find("IncludeItemTypes=MusicArtist", 1, true) then
+      return { ok = true, status = 200, body = "artists" }
     elseif url:find("/Items/", 1, true) then
       return { ok = true, status = 200, body = "single-item" }
     end
@@ -54,6 +70,18 @@ jarvis = {
         return { ServerName = "Test Jellyfin" }
       elseif body == "single-item" then
         return tracks[2]
+      elseif body == "users" then
+        return { { Id = "user-1", Name = "Test User" } }
+      elseif body == "playlists" then
+        return { Items = { { Id = "playlist-1", Name = "Road Trip", ChildCount = 2 } }, TotalRecordCount = 1 }
+      elseif body == "albums" then
+        return { Items = { { Id = "album-1", Name = "Album One", AlbumArtist = "Artist One", ChildCount = 2 } }, TotalRecordCount = 1 }
+      elseif body == "artists" then
+        return { Items = { { Id = "artist-1", Name = "Artist One", ChildCount = 5 } }, TotalRecordCount = 1 }
+      elseif body == "playlist-items" or body == "album-items" or body == "artist-items" then
+        return { Items = { tracks[1], tracks[2] }, TotalRecordCount = 2 }
+      elseif body == "liked-items" then
+        return { Items = { tracks[3] }, TotalRecordCount = 1 }
       elseif body == "items" then
         return { Items = tracks }
       end
@@ -130,6 +158,28 @@ assert_equal(snapshot.value.repeat_mode, "off", "initial repeat mode")
 assert_true(snapshot.value.can_reorder, "queue supports reordering")
 assert_true(decoded_empty_arrays > 0, "empty arrays must be decoded from []")
 print("PASS: stream URL, modern auth, Artists strings and snapshot contract")
+
+local library = plugin.music({ op = "library" }).value
+assert_equal(library.playlists[1].ID, "playlist-1", "library playlist ID")
+assert_equal(library.playlists[1].Title, "Road Trip", "library playlist title")
+assert_equal(library.albums[1].ID, "album:album-1", "library album ID")
+assert_equal(library.artists[1].ID, "artist:artist-1", "library artist ID")
+assert_equal(library.liked_count, 1, "library favorite count")
+assert_equal(library.sections[2].id, "albums", "library album section")
+assert_true(fetch_calls[#fetch_calls].url:find("/Users/user-1/Items?", 1, true) ~= nil, "library uses resolved user ID")
+local users_action = plugin.panel_action({ action = "users" })
+assert_contains(users_action.message, "user-1", "user ID helper action")
+local playlist_items = plugin.music({ op = "playlist_items", args = { id = "playlist-1" } }).value
+assert_equal(playlist_items.tracks[2].ID, "track-2", "playlist item order")
+assert_equal(plugin.music({ op = "playlist_items", args = { id = "album:album-1" } }).value.items[1].ID, "track-1", "album items")
+assert_equal(plugin.music({ op = "playlist_items", args = { id = "artist:artist-1" } }).value.items[2].ID, "track-2", "artist items")
+assert_equal(plugin.music({ op = "playlist_items", args = { id = "liked" } }).value.title, "Мне нравится", "favorite items")
+local before_collection_play = #play_calls
+plugin.music({ op = "play_playlist", args = { id = "playlist-1", index = 1 } })
+assert_equal(#play_calls, before_collection_play + 1, "playlist playback starts selected item")
+assert_contains(play_calls[#play_calls].url, "/Audio/track-2/stream.mp3", "playlist starts at selected index")
+assert_equal(plugin.music({ op = "snapshot" }).value.next[1].ID, "track-1", "playlist queues remaining items")
+print("PASS: Jellyfin library, playlists, albums, artists, favorites and collection playback")
 
 audio_state = { playing = true, buffering = false, ended = false, pos = 12, dur = 30, error = "", generation = audio_generation }
 timer_callback()

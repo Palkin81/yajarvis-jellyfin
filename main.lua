@@ -1,5 +1,5 @@
 -- Jellyfin radio provider for YaJarvis 0.11.0+
-local cfg = { url = "", api_key = "" }
+local cfg = { url = "", api_key = "", user_id = "" }
 local state = {
   phase = "idle",
   queue = {},
@@ -66,6 +66,7 @@ local function apply_settings()
   local settings = type(jarvis.settings) == "table" and jarvis.settings or {}
   cfg.url = trim(settings.url):gsub("/+$", "")
   cfg.api_key = trim(settings.api_key)
+  cfg.user_id = trim(settings.user_id)
 end
 
 local function auth_header()
@@ -118,6 +119,112 @@ local function parse_items(data)
     end
   end
   return result
+end
+
+
+local function list_users()
+  local users = request("/Users")
+  if type(users) ~= "table" then error("Jellyfin не вернул список пользователей") end
+  return users
+end
+
+local function resolve_user_id()
+  if cfg.user_id ~= "" then return cfg.user_id end
+  local users = list_users()
+  if #users == 1 and trim(users[1].Id) ~= "" then return tostring(users[1].Id) end
+  error("Для медиатеки укажите User ID Jellyfin в настройках. Нажмите «Показать пользователей», чтобы узнать ID.")
+end
+
+local function user_items_path(user_id, query)
+  return "/Users/" .. encode(user_id) .. "/Items?" .. query
+end
+
+local function parse_collection_items(data, kind)
+  local result = {}
+  if type(data.Items) ~= "table" then return result end
+  for _, item in ipairs(data.Items) do
+    if type(item) == "table" and trim(item.Id) ~= "" then
+      local artists = type(item.Artists) == "table" and item.Artists or {}
+      local author = type(artists[1]) == "string" and artists[1] or item.AlbumArtist
+      local id = tostring(item.Id)
+      if kind == "album" then id = "album:" .. id end
+      if kind == "artist" then id = "artist:" .. id end
+      result[#result + 1] = {
+        ID = id,
+        Title = trim(item.Name) ~= "" and trim(item.Name) or "Без названия",
+        Author = kind == "album" and trim(author) or "",
+        Thumb = "",
+        Count = tostring(math.max(0, tonumber(item.ChildCount) or 0)),
+        Generated = false,
+      }
+    end
+  end
+  return result
+end
+
+local function collection_tracks(id)
+  id = trim(id)
+  if id == "" then error("Не указан id коллекции") end
+  local user_id = resolve_user_id()
+  local data
+  local title
+  if id == "liked" then
+    data = request(user_items_path(user_id,
+      "Filters=IsFavorite&IncludeItemTypes=Audio&Recursive=true&Limit=200"
+      .. "&Fields=RunTimeTicks,Album,Artists,AlbumArtist"))
+    title = "Мне нравится"
+  elseif id:sub(1, 6) == "album:" then
+    local item_id = id:sub(7)
+    if item_id == "" then error("Не указан id альбома") end
+    data = request(user_items_path(user_id,
+      "ParentId=" .. encode(item_id) .. "&IncludeItemTypes=Audio&Recursive=true&Limit=200"
+      .. "&Fields=RunTimeTicks,Album,Artists,AlbumArtist"))
+    title = "Альбом"
+  elseif id:sub(1, 7) == "artist:" then
+    local item_id = id:sub(8)
+    if item_id == "" then error("Не указан id исполнителя") end
+    data = request(user_items_path(user_id,
+      "ArtistIds=" .. encode(item_id) .. "&IncludeItemTypes=Audio&Recursive=true&Limit=200"
+      .. "&Fields=RunTimeTicks,Album,Artists,AlbumArtist"))
+    title = "Исполнитель"
+  else
+    data = request("/Playlists/" .. encode(id) .. "/Items?UserId=" .. encode(user_id)
+      .. "&Limit=200&Fields=RunTimeTicks,Album,Artists,AlbumArtist")
+    title = "Плейлист Jellyfin"
+  end
+  return parse_items(data), title
+end
+
+local function fetch_library()
+  local user_id = resolve_user_id()
+  local fields = "&Fields=ChildCount,RunTimeTicks,Album,Artists,AlbumArtist"
+  local playlists_data = request(user_items_path(user_id,
+    "IncludeItemTypes=Playlist&Recursive=true&SortBy=SortName&Limit=200" .. fields))
+  local albums_data = request(user_items_path(user_id,
+    "IncludeItemTypes=MusicAlbum&Recursive=true&SortBy=SortName&Limit=200" .. fields))
+  local artists_data = request(user_items_path(user_id,
+    "IncludeItemTypes=MusicArtist&Recursive=true&SortBy=SortName&Limit=200" .. fields))
+  local liked_count = 0
+  local liked_ok, liked_data = pcall(request, user_items_path(user_id,
+    "Filters=IsFavorite&IncludeItemTypes=Audio&Recursive=true&Limit=1"))
+  if liked_ok and type(liked_data) == "table" then
+    liked_count = math.max(0, tonumber(liked_data.TotalRecordCount) or
+      (type(liked_data.Items) == "table" and #liked_data.Items or 0))
+  else
+    log_safe("Не удалось получить избранные треки Jellyfin: " .. tostring(liked_data))
+  end
+  return {
+    liked = liked_count > 0,
+    liked_count = liked_count,
+    sections = {
+      { id = "playlists", label = "Плейлисты", icon = "list", kind = "playlist" },
+      { id = "albums", label = "Альбомы", icon = "music", kind = "playlist" },
+      { id = "artists", label = "Исполнители", icon = "music", kind = "playlist" },
+    },
+    playlists = array_or_empty(parse_collection_items(playlists_data, "playlist")),
+    albums = array_or_empty(parse_collection_items(albums_data, "album")),
+    artists = array_or_empty(parse_collection_items(artists_data, "artist")),
+  }
 end
 
 local function fetch_random()
@@ -196,11 +303,15 @@ local function remember_current()
   end
 end
 
-local function shuffle_queue()
-  for i = #state.queue, 2, -1 do
+local function shuffle_list(list)
+  for i = #list, 2, -1 do
     local j = math.random(i)
-    state.queue[i], state.queue[j] = state.queue[j], state.queue[i]
+    list[i], list[j] = list[j], list[i]
   end
+end
+
+local function shuffle_queue()
+  shuffle_list(state.queue)
 end
 
 local function next_track(autofill)
@@ -511,6 +622,26 @@ function music(req)
   elseif op == "queue_clear" then
     state.queue = {}
     return reply(build_snapshot())
+  elseif op == "library" then
+    return reply(fetch_library())
+  elseif op == "playlist_items" then
+    local items, title = collection_tracks(args.id)
+    return reply({ items = array_or_empty(items), tracks = array_or_empty(items), title = title })
+  elseif op == "play_playlist" then
+    local items = collection_tracks(args.id)
+    if #items == 0 then error("В коллекции Jellyfin нет аудиотреков") end
+    if args.shuffle == true then shuffle_list(items) end
+    local index = math.floor(tonumber(args.index) or 0)
+    if index < 0 or index >= #items then error("Неверная позиция в коллекции") end
+    if args.queue == true and state.phase ~= "idle" then
+      for i = index + 1, #items do state.queue[#state.queue + 1] = items[i] end
+      return reply(build_snapshot())
+    end
+    local selected = items[index + 1]
+    state.queue = {}
+    for i = index + 2, #items do state.queue[#state.queue + 1] = items[i] end
+    remember_current()
+    return reply(start_track(selected, 0))
   elseif op == "search" then
     local query = trim(args.query)
     if query == "" then error("Введите поисковый запрос") end
@@ -572,7 +703,19 @@ end
 
 function panel_action(req)
   req = type(req) == "table" and req or {}
-  if trim(req.action) ~= "check" then error("Неизвестное действие") end
+  local action = trim(req.action)
+  if action == "users" then
+    local users = list_users()
+    local lines = {}
+    for _, user in ipairs(users) do
+      if type(user) == "table" and trim(user.Id) ~= "" then
+        lines[#lines + 1] = trim(user.Name) .. " — " .. tostring(user.Id)
+      end
+    end
+    if #lines == 0 then return { message = "Jellyfin не вернул пользователей." } end
+    return { message = "User ID Jellyfin:\n" .. table.concat(lines, "\n") }
+  end
+  if action ~= "check" then error("Неизвестное действие") end
   local data = request("/System/Info")
   local name = trim(data.ServerName)
   return {
