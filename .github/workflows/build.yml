@@ -29,3 +29,15 @@ jobs:
         run: cargo build --release --target x86_64-unknown-linux-gnu -p plugin
       - name: Build aarch64
         run: cargo zigbuild --release --target aarch64-unknown-linux-musl -p plugin
+      - name: Package aarch64 plugin
+        run: |
+          mkdir -p dist/arm64
+          cp target/aarch64-unknown-linux-musl/release/plugin dist/arm64/plugin
+          jq '.arch = "arm64"' plugin.json > dist/arm64/plugin.json
+          (cd dist/arm64 && zip -q -j ../jarvis-plugin-arm64.zip plugin plugin.json)
+      - name: Upload aarch64 ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-plugin-arm64
+          path: dist/jarvis-plugin-arm64.zip
+          if-no-files-found: error
