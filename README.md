@@ -37,7 +37,7 @@ Lua-плагин для YaJarvis 0.11.0+ с медиатекой Jellyfin, по�
 
 - **API-ключ:** существующий ключ используется как AccessToken; запросы авторизации не выполняются.
 - **Логин и пароль:** `POST /Users/AuthenticateByName` с JSON `Username` и `Pw`; сервер возвращает `AccessToken` и `User.Id`.
-- **Quick Connect:** проверяется `GET /QuickConnect/Enabled`, создаётся запрос через `POST /QuickConnect/Initiate` (для старых серверов при HTTP 404/405 используется GET), затем плагин опрашивает `GET /QuickConnect/Connect?Secret=…` каждые 5 секунд. После подтверждения выполняется `POST /Users/AuthenticateWithQuickConnect` с подтверждённым Secret.
+- **Quick Connect:** проверяется `GET /QuickConnect/Enabled`, создаётся запрос через `POST /QuickConnect/Initiate` (для старых серверов при HTTP 404/405 используется GET), затем плагин опрашивает `GET /QuickConnect/Connect?Secret=…` каждые 5 секунд. После подтверждения выполняется `POST /Users/AuthenticateWithQuickConnect` с подтверждённым Secret; для Jellyfin 10.7 при неуспешном ответе повторяется запрос с legacy-полем `Token`.
 
 Для Quick Connect функция должна быть включена в панели управления Jellyfin. Код подтверждается на другом устройстве, где пользователь уже вошёл в Jellyfin. Срок ожидания в плагине — 10 минут.
 
