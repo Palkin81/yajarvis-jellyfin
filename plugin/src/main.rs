@@ -32,6 +32,7 @@ struct Inner {
     generation: AtomicU64,
     paused: AtomicBool,
     volume: AtomicU32,
+    auto_fill: AtomicBool,
     data_dir: PathBuf,
     quick_connect_secret: Mutex<Option<String>>,
     pending_login_username: Mutex<Option<String>>,
@@ -95,7 +96,7 @@ impl Inner {
             "can_reorder": false,
             "repeat_mode": "off",
             "shuffle": false,
-            "radio": true,
+            "radio": self.auto_fill.load(Ordering::Acquire),
             "repeat": false,
             "can_like": false,
             "liked_ids": [],
@@ -127,6 +128,7 @@ impl Inner {
         self.cancel();
         self.paused.store(false, Ordering::Release);
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.auto_fill.store(true, Ordering::Release);
         *self.playback.lock().unwrap_or_else(|e| e.into_inner()) = Playback::default();
         self.pcm_end().await;
         self.publish().await;
@@ -159,6 +161,7 @@ impl Inner {
 }
 
 async fn fill_queue(inner: &Inner) -> Result<(), String> {
+    if !inner.auto_fill.load(Ordering::Acquire) { return Ok(()); }
     let len = inner.queue.lock().unwrap_or_else(|e| e.into_inner()).len();
     if len >= 5 { return Ok(()); }
     let tracks = inner.client()?.random_tracks().await?;
@@ -271,6 +274,7 @@ impl JellyfinPlugin {
                 generation: AtomicU64::new(0),
                 paused: AtomicBool::new(false),
                 volume: AtomicU32::new(1.0f32.to_bits()),
+                auto_fill: AtomicBool::new(true),
                 data_dir,
                 quick_connect_secret: Mutex::new(None),
                 pending_login_username: Mutex::new(None),
@@ -285,6 +289,29 @@ impl JellyfinPlugin {
             "state" => {
                 let state = self.inner.state();
                 Ok(json!({"value": state, "state": state}))
+            }
+            "library" => {
+                let playlists = self.inner.client()?.playlists().await?;
+                Ok(json!({"value": {"playlists": playlists, "albums": [], "artists": [], "liked": false}, "state": self.inner.state()}))
+            }
+            "playlist_items" => {
+                let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                let tracks = self.inner.client()?.playlist_tracks(id).await?;
+                let items: Vec<Value> = tracks.iter().map(Track::to_json).collect();
+                Ok(json!({"value": {"items": items, "tracks": items, "title": "Плейлист Jellyfin"}, "state": self.inner.state()}))
+            }
+            "play_playlist" => {
+                let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                let tracks = self.inner.client()?.playlist_tracks(id).await?;
+                if tracks.is_empty() { return Err("Плейлист Jellyfin пуст.".into()); }
+                {
+                    let mut queue = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    *queue = tracks.into();
+                }
+                self.inner.auto_fill.store(false, Ordering::Release);
+                self.inner.start();
+                let state = self.inner.state();
+                Ok(json!({"value": state["cur"], "state": state}))
             }
             "snapshot" => {
                 let snapshot = self.inner.snapshot();

@@ -188,6 +188,66 @@ impl JellyfinClient {
         else { Ok(format!("Связь с Jellyfin установлена: {name}.")) }
     }
 
+    fn require_user_id(&self) -> Result<&str, String> {
+        if self.config.user_id.is_empty() {
+            Err("Сначала подключите учётную запись Jellyfin.".into())
+        } else {
+            Ok(&self.config.user_id)
+        }
+    }
+
+    fn valid_item_id(id: &str) -> bool {
+        !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    }
+
+    fn parse_tracks(data: &Value) -> Result<Vec<Track>, String> {
+        let items = data.get("Items").and_then(Value::as_array)
+            .ok_or("Jellyfin не вернул список элементов.")?;
+        let tracks: Vec<Track> = items.iter().filter_map(|item| {
+            let id = item.get("Id")?.as_str()?.trim();
+            let title = item.get("Name")?.as_str()?.trim();
+            if !Self::valid_item_id(id) || title.is_empty() { return None; }
+            let artist = item.get("AlbumArtist").and_then(Value::as_str)
+                .or_else(|| item.get("Artists").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str))
+                .unwrap_or("").trim().to_owned();
+            let album = item.get("Album").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+            let duration = item.get("RunTimeTicks").and_then(Value::as_f64).unwrap_or(0.0) / 10_000_000.0;
+            Some(Track { id: id.to_owned(), title: title.to_owned(), artist, album, duration })
+        }).collect();
+        Ok(tracks)
+    }
+
+    pub async fn playlists(&self) -> Result<Vec<Value>, String> {
+        let user_id = self.require_user_id()?.to_owned();
+        let mut url = self.endpoint("/Playlists")?;
+        url.query_pairs_mut().append_pair("UserId", &user_id)
+            .append_pair("Fields", "ChildCount,PrimaryImageAspectRatio");
+        let data = self.auth_json(self.http.get(url)).await?;
+        let items = data.get("Items").and_then(Value::as_array)
+            .ok_or("Jellyfin не вернул список плейлистов.")?;
+        Ok(items.iter().filter_map(|item| {
+            let id = item.get("Id")?.as_str()?;
+            if !Self::valid_item_id(id) { return None; }
+            Some(json!({
+                "ID": id,
+                "Title": item.get("Name").and_then(Value::as_str).unwrap_or("Плейлист"),
+                "Author": item.get("Owner").and_then(Value::as_str).unwrap_or(""),
+                "Count": item.get("ChildCount").and_then(Value::as_u64).unwrap_or(0),
+                "source": "jellyfin"
+            }))
+        }).collect())
+    }
+
+    pub async fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>, String> {
+        if !Self::valid_item_id(playlist_id) { return Err("Некорректный ID плейлиста Jellyfin.".into()); }
+        let user_id = self.require_user_id()?.to_owned();
+        let mut url = self.endpoint(&format!("/Playlists/{playlist_id}/Items"))?;
+        url.query_pairs_mut().append_pair("UserId", &user_id)
+            .append_pair("Fields", "RunTimeTicks,Artists,Album,AlbumArtist");
+        let data = self.auth_json(self.http.get(url)).await?;
+        Self::parse_tracks(&data)
+    }
+
     pub async fn random_tracks(&self) -> Result<Vec<Track>, String> {
         let url = self.endpoint("/Items")?;
         let response = self.http.get(url)
