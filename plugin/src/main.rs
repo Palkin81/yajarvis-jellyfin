@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 use std::path::PathBuf;
+use zeroize::Zeroize;
 
 #[derive(Clone)]
 struct Playback {
@@ -372,8 +373,7 @@ impl JellyfinPlugin {
                     "artists": [],
                     "liked": false,
                     "sections": [
-                        {"id": "playlists", "label": "Плейлисты", "kind": "playlist"},
-                        {"id": "albums", "label": "Альбомы", "kind": "playlist"}
+                        {"id": "playlists", "label": "Плейлисты", "kind": "playlist"}
                     ]
                 }, "state": self.inner.state()}))
             }
@@ -392,6 +392,7 @@ impl JellyfinPlugin {
                     *queue = tracks.into();
                 }
                 self.inner.auto_fill.store(false, Ordering::Release);
+                if self.inner.shuffle.load(Ordering::Acquire) { self.inner.shuffle_queue(); }
                 self.inner.start();
                 let state = self.inner.state();
                 Ok(json!({"value": state["cur"], "state": state}))
@@ -550,10 +551,10 @@ impl JellyfinPlugin {
         Ok(())
     }
 
-    async fn panel_action(&self, params: Value) -> Result<Value, String> {
-        let action = params.get("action").and_then(Value::as_str).unwrap_or("");
-        let step = params.get("step").and_then(Value::as_str).unwrap_or("");
-        let value = params.get("value").and_then(Value::as_str).unwrap_or("");
+    async fn panel_action(&self, mut params: Value) -> Result<Value, String> {
+        let action = params.get("action").and_then(Value::as_str).unwrap_or("").to_owned();
+        let step = params.get("step").and_then(Value::as_str).unwrap_or("").to_owned();
+        let value = params.get("value").and_then(Value::as_str).unwrap_or("").to_owned();
         match action {
             "check" => {
                 let message = self.inner.client()?.check().await?;
@@ -587,9 +588,13 @@ impl JellyfinPlugin {
             "login" if step == "password" => {
                 let username = self.inner.pending_login_username.lock().unwrap_or_else(|e| e.into_inner()).take()
                     .ok_or("Сначала укажите имя пользователя Jellyfin.")?;
-                if value.is_empty() { return Err("Укажите пароль Jellyfin.".into()); }
-                let result = self.inner.client()?.authenticate_by_name(&username, value).await;
-                if value.len() > 0 { /* пароль не сохраняется и не включается в результат */ }
+                if let Some(object) = params.as_object_mut() {
+                    object.insert("value".into(), Value::Null);
+                }
+                let mut password = value;
+                if password.is_empty() { password.zeroize(); return Err("Укажите пароль Jellyfin.".into()); }
+                let result = self.inner.client()?.authenticate_by_name(&username, &password).await;
+                password.zeroize();
                 let (token, user_id) = result?;
                 self.save_session(token, user_id)?;
                 Ok(json!({"message": "Вход в Jellyfin выполнен."}))
