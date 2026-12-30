@@ -128,6 +128,12 @@ impl Inner {
         self.publish().await;
     }
 
+    fn set_error(&self, error: String) {
+        let mut p = self.playback.lock().unwrap_or_else(|e| e.into_inner());
+        p.active = false;
+        p.error = error;
+    }
+
     fn set_paused(&self, value: bool) {
         self.paused.store(value, Ordering::Release);
         let mut p = self.playback.lock().unwrap_or_else(|e| e.into_inner());
@@ -162,10 +168,7 @@ async fn playback_loop(inner: Arc<Inner>, generation: u64) {
         if inner.generation.load(Ordering::Acquire) != generation { break; }
         if let Err(error) = fill_queue(&inner).await {
             if inner.generation.load(Ordering::Acquire) == generation {
-                let mut p = inner.playback.lock().unwrap_or_else(|e| e.into_inner());
-                p.active = false;
-                p.error = error;
-                drop(p);
+                inner.set_error(error);
                 inner.publish().await;
             }
             break;
@@ -184,10 +187,7 @@ async fn playback_loop(inner: Arc<Inner>, generation: u64) {
         let pcm = match bytes.and_then(decode_mp3) {
             Ok(pcm) => pcm,
             Err(error) => {
-                let mut p = inner.playback.lock().unwrap_or_else(|e| e.into_inner());
-                p.error = error;
-                p.active = false;
-                drop(p);
+                inner.set_error(error);
                 inner.publish().await;
                 break;
             }
