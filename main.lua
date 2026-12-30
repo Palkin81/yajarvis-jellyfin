@@ -47,8 +47,8 @@ local function redact_secret(value)
       end
     end
   end
-  message = message:gsub("([Aa][Pp][Ii][Kk][Ee][Yy]=)[^&%s\\\"']+", "%1***")
-  message = message:gsub("([Ss][Ee][Cc][Rr][Ee][Tt]=)[^&%s\\\"']+", "%1***")
+  message = message:gsub("([Aa][Pp][Ii][Kk][Ee][Yy]=)[^&%s]+", "%1***")
+  message = message:gsub("([Ss][Ee][Cc][Rr][Ee][Tt]=)[^&%s]+", "%1***")
   return message
 end
 
@@ -241,6 +241,13 @@ local function poll_quick_connect()
   local auth_response = raw_request(
     "/Users/AuthenticateWithQuickConnect", "POST", body, client_auth_header()
   )
+  if not auth_response.ok and (auth_response.status == 400 or auth_response.status == 401) then
+    -- Jellyfin 10.7 used Token; 10.8+ uses Secret.
+    local legacy_body = jarvis.json.encode({ Token = secret })
+    auth_response = raw_request(
+      "/Users/AuthenticateWithQuickConnect", "POST", legacy_body, client_auth_header()
+    )
+  end
   local auth_data = decode_response(auth_response)
   local user = save_auth(auth_data)
   quick_connect.secret = ""
