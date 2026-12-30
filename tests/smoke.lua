@@ -159,27 +159,6 @@ assert_true(snapshot.value.can_reorder, "queue supports reordering")
 assert_true(decoded_empty_arrays > 0, "empty arrays must be decoded from []")
 print("PASS: stream URL, modern auth, Artists strings and snapshot contract")
 
-local library = plugin.music({ op = "library" }).value
-assert_equal(library.playlists[1].ID, "playlist-1", "library playlist ID")
-assert_equal(library.playlists[1].Title, "Road Trip", "library playlist title")
-assert_equal(library.albums[1].ID, "album:album-1", "library album ID")
-assert_equal(library.artists[1].ID, "artist:artist-1", "library artist ID")
-assert_equal(library.liked_count, 1, "library favorite count")
-assert_equal(library.sections[2].id, "albums", "library album section")
-assert_true(fetch_calls[#fetch_calls].url:find("/Users/user-1/Items?", 1, true) ~= nil, "library uses resolved user ID")
-local users_action = plugin.panel_action({ action = "users" })
-assert_contains(users_action.message, "user-1", "user ID helper action")
-local playlist_items = plugin.music({ op = "playlist_items", args = { id = "playlist-1" } }).value
-assert_equal(playlist_items.tracks[2].ID, "track-2", "playlist item order")
-assert_equal(plugin.music({ op = "playlist_items", args = { id = "album:album-1" } }).value.items[1].ID, "track-1", "album items")
-assert_equal(plugin.music({ op = "playlist_items", args = { id = "artist:artist-1" } }).value.items[2].ID, "track-2", "artist items")
-assert_equal(plugin.music({ op = "playlist_items", args = { id = "liked" } }).value.title, "Мне нравится", "favorite items")
-local before_collection_play = #play_calls
-plugin.music({ op = "play_playlist", args = { id = "playlist-1", index = 1 } })
-assert_equal(#play_calls, before_collection_play + 1, "playlist playback starts selected item")
-assert_contains(play_calls[#play_calls].url, "/Audio/track-2/stream.mp3", "playlist starts at selected index")
-assert_equal(plugin.music({ op = "snapshot" }).value.next[1].ID, "track-1", "playlist queues remaining items")
-print("PASS: Jellyfin library, playlists, albums, artists, favorites and collection playback")
 
 audio_state = { playing = true, buffering = false, ended = false, pos = 12, dur = 30, error = "", generation = audio_generation }
 timer_callback()
@@ -308,6 +287,28 @@ local failed_state = plugin.music({ op = "state" }).state
 assert_true(not failed_state.status:find("test-key", 1, true), "raw API key leaked into failed state")
 assert_contains(failed_state.status, "ApiKey=***", "masked ApiKey in failed state")
 print("PASS: audio.play URL errors are redacted in return value and state")
+
+local library = plugin.music({ op = "library" }).value
+assert_equal(library.playlists[1].ID, "playlist-1", "library playlist ID")
+assert_equal(library.playlists[1].Title, "Road Trip", "library playlist title")
+assert_equal(library.albums[1].ID, "album:album-1", "library album ID")
+assert_equal(library.artists[1].ID, "artist:artist-1", "library artist ID")
+assert_equal(library.liked_count, 1, "library favorite count")
+assert_equal(library.sections[2].id, "albums", "library album section")
+assert_true(fetch_calls[#fetch_calls].url:find("/Users/user-1/Items?", 1, true) ~= nil, "library uses resolved user ID")
+local users_action = plugin.panel_action({ action = "users" })
+assert_contains(users_action.message, "user-1", "user ID helper action")
+local playlist_items = plugin.music({ op = "playlist_items", args = { id = "playlist-1" } }).value
+assert_equal(playlist_items.tracks[2].ID, "track-2", "playlist item order")
+assert_equal(plugin.music({ op = "playlist_items", args = { id = "album:album-1" } }).value.items[1].ID, "track-1", "album items")
+assert_equal(plugin.music({ op = "playlist_items", args = { id = "artist:artist-1" } }).value.items[2].ID, "track-2", "artist items")
+assert_equal(plugin.music({ op = "playlist_items", args = { id = "liked" } }).value.title, "Мне нравится", "favorite items")
+local before_collection_play = #play_calls
+plugin.music({ op = "play_playlist", args = { id = "playlist-1", index = 1 } })
+assert_equal(#play_calls, before_collection_play + 1, "playlist playback starts selected item")
+assert_contains(play_calls[#play_calls].url, "/Audio/track-2/stream.mp3", "playlist starts at selected index")
+assert_equal(plugin.music({ op = "snapshot" }).value.next[1].ID, "track-1", "playlist queues remaining items")
+print("PASS: Jellyfin library, playlists, albums, artists, favorites and collection playback")
 
 plugin.stop()
 assert_true(timer_cancelled, "poll timer cancelled on stop")

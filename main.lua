@@ -213,17 +213,35 @@ local function fetch_library()
   else
     log_safe("Не удалось получить избранные треки Jellyfin: " .. tostring(liked_data))
   end
+  local playlists = parse_collection_items(playlists_data, "playlist")
+  local albums = parse_collection_items(albums_data, "album")
+  local artists = parse_collection_items(artists_data, "artist")
+  local sections = {}
+  for _, album in ipairs(albums) do
+    sections[#sections + 1] = {
+      id = album.ID,
+      label = "Альбом: " .. album.Title .. (album.Author ~= "" and " — " .. album.Author or ""),
+      icon = "music",
+      kind = "playlist",
+      count = tonumber(album.Count) > 0 and album.Count or nil,
+    }
+  end
+  for _, artist in ipairs(artists) do
+    sections[#sections + 1] = {
+      id = artist.ID,
+      label = "Исполнитель: " .. artist.Title,
+      icon = "mic",
+      kind = "playlist",
+      count = tonumber(artist.Count) > 0 and artist.Count or nil,
+    }
+  end
   return {
     liked = liked_count > 0,
     liked_count = liked_count,
-    sections = {
-      { id = "playlists", label = "Плейлисты", icon = "list", kind = "playlist" },
-      { id = "albums", label = "Альбомы", icon = "music", kind = "playlist" },
-      { id = "artists", label = "Исполнители", icon = "music", kind = "playlist" },
-    },
-    playlists = array_or_empty(parse_collection_items(playlists_data, "playlist")),
-    albums = array_or_empty(parse_collection_items(albums_data, "album")),
-    artists = array_or_empty(parse_collection_items(artists_data, "artist")),
+    sections = array_or_empty(sections),
+    playlists = array_or_empty(playlists),
+    albums = array_or_empty(albums),
+    artists = array_or_empty(artists),
   }
 end
 
