@@ -1,5 +1,6 @@
 -- Jellyfin radio provider for YaJarvis 0.11.0+
-local cfg = { url = "", api_key = "", user_id = "" }
+local cfg = { url = "", api_key = "", user_id = "", auth_mode = "api_key", username = "", password = "", token = "", auth_user_id = "" }
+local quick_connect = { secret = "", code = "", started_at = 0, timer = nil }
 local state = {
   phase = "idle",
   queue = {},
@@ -34,16 +35,20 @@ end
 
 local function redact_secret(value)
   local message = tostring(value or "")
-  if cfg.api_key ~= "" then
-    local escaped = cfg.api_key:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
-    message = message:gsub(escaped, "***")
-    local encoded = encode(cfg.api_key)
-    if encoded ~= cfg.api_key then
-      local encoded_pattern = encoded:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
-      message = message:gsub(encoded_pattern, "***")
+  local secrets = { cfg.api_key, cfg.password, cfg.token, quick_connect.secret }
+  for _, secret in ipairs(secrets) do
+    if type(secret) == "string" and secret ~= "" then
+      local escaped = secret:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+      message = message:gsub(escaped, "***")
+      local encoded = encode(secret)
+      if encoded ~= secret then
+        local encoded_pattern = encoded:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+        message = message:gsub(encoded_pattern, "***")
+      end
     end
   end
-  message = message:gsub("([Aa][Pp][Ii][Kk][Ee][Yy]=)[^&%s\"']+", "%1***")
+  message = message:gsub("([Aa][Pp][Ii][Kk][Ee][Yy]=)[^&%s\\\"']+", "%1***")
+  message = message:gsub("([Ss][Ee][Cc][Rr][Ee][Tt]=)[^&%s\\\"']+", "%1***")
   return message
 end
 
@@ -62,40 +67,228 @@ local function array_or_empty(value)
   return value
 end
 
-local function apply_settings()
+local function apply_settings(invalidate)
   local settings = type(jarvis.settings) == "table" and jarvis.settings or {}
-  cfg.url = trim(settings.url):gsub("/+$", "")
-  cfg.api_key = trim(settings.api_key)
-  cfg.user_id = trim(settings.user_id)
+  local next_url = trim(settings.url):gsub("/+$", "")
+  local next_api_key = trim(settings.api_key)
+  local next_user_id = trim(settings.user_id)
+  local next_mode = trim(settings.auth_mode) ~= "" and trim(settings.auth_mode) or "api_key"
+  local next_username = trim(settings.username)
+  local next_password = trim(settings.password)
+
+  local changed = cfg.url ~= next_url or cfg.auth_mode ~= next_mode
+    or cfg.username ~= next_username or cfg.password ~= next_password
+    or cfg.api_key ~= next_api_key
+  cfg.url = next_url
+  cfg.api_key = next_api_key
+  cfg.user_id = next_user_id
+  cfg.auth_mode = next_mode
+  cfg.username = next_username
+  cfg.password = next_password
+
+  if invalidate and changed then
+    cfg.token = ""
+    cfg.auth_user_id = ""
+    pcall(jarvis.store.set, "jellyfin_auth", nil)
+  end
+end
+
+local function client_auth_header()
+  return 'MediaBrowser Client="YaJarvis", Device="YaJarvis", DeviceId="yajarvis-jellyfin", Version="0.3.0"'
+end
+
+local function active_token()
+  if cfg.auth_mode == "api_key" then return cfg.api_key end
+  return cfg.token
 end
 
 local function auth_header()
   if base_url() == "" then error("Укажите адрес Jellyfin в настройках плагина") end
-  if cfg.api_key == "" then error("Укажите API-ключ Jellyfin в настройках плагина") end
-  return 'MediaBrowser Token="' .. cfg.api_key .. '"'
+  local token = active_token()
+  if token == "" then
+    if cfg.auth_mode == "password" then
+      error("Не удалось получить токен Jellyfin. Проверьте логин и пароль.")
+    elseif cfg.auth_mode == "quick_connect" then
+      error("Сначала нажмите «Подключить через Quick Connect» и подтвердите код в клиенте Jellyfin.")
+    end
+    error("Укажите API-ключ Jellyfin в настройках плагина")
+  end
+  return 'MediaBrowser Token="' .. token .. '"'
 end
 
-local function request(path)
-  local ok, response = pcall(jarvis.fetch, base_url() .. path, {
-    method = "GET",
-    headers = {
-      ["Accept"] = "application/json",
-      ["Authorization"] = auth_header(),
-    },
+local function raw_request(path, method, body, authorization)
+  if base_url() == "" then error("Укажите адрес Jellyfin в настройках плагина") end
+  local headers = { ["Accept"] = "application/json" }
+  if authorization and authorization ~= "" then headers["Authorization"] = authorization end
+  if body ~= nil then headers["Content-Type"] = "application/json" end
+  local options = {
+    method = method or "GET",
+    headers = headers,
     timeout_ms = 10000,
-  })
+  }
+  if body ~= nil then options.body = body end
+  local ok, response = pcall(jarvis.fetch, base_url() .. path, options)
   if not ok then error("Ошибка запроса Jellyfin: " .. redact_secret(response)) end
-  if type(response) ~= "table" or not response.ok then
-    local status = type(response) == "table" and response.status or "нет ответа"
-    error("Jellyfin вернул HTTP " .. tostring(status))
+  if type(response) ~= "table" then error("Jellyfin не вернул HTTP-ответ") end
+  return response
+end
+
+local function decode_response(response)
+  if not response.ok then
+    error("Jellyfin вернул HTTP " .. tostring(response.status or "нет ответа"))
   end
   local decoded, data = pcall(jarvis.json.decode, response.body or "")
-  if not decoded or type(data) ~= "table" then
-    error("Jellyfin вернул некорректный JSON")
-  end
+  if not decoded then error("Jellyfin вернул некорректный JSON") end
   return data
 end
 
+local function save_auth(data)
+  local token = type(data) == "table" and trim(data.AccessToken) or ""
+  if token == "" then error("Jellyfin не вернул токен доступа") end
+  local user = type(data.User) == "table" and data.User or {}
+  cfg.token = token
+  cfg.auth_user_id = trim(user.Id)
+  local saved = {
+    url = base_url(),
+    mode = cfg.auth_mode,
+    username = cfg.username,
+    token = token,
+    user_id = cfg.auth_user_id,
+  }
+  local ok, err = pcall(jarvis.store.set, "jellyfin_auth", saved)
+  if not ok then
+    cfg.token = ""
+    cfg.auth_user_id = ""
+    error("Не удалось сохранить токен Jellyfin: " .. redact_secret(err))
+  end
+  return user
+end
+
+local function load_saved_auth()
+  local ok, saved = pcall(jarvis.store.get, "jellyfin_auth")
+  if ok and type(saved) == "table"
+    and saved.url == base_url()
+    and saved.mode == cfg.auth_mode
+    and saved.username == cfg.username
+    and trim(saved.token) ~= "" then
+    cfg.token = trim(saved.token)
+    cfg.auth_user_id = trim(saved.user_id)
+  end
+end
+
+local function authenticate_password()
+  if cfg.username == "" then error("Укажите логин Jellyfin в настройках плагина") end
+  if cfg.password == "" then error("Укажите пароль Jellyfin в настройках плагина") end
+  local body = jarvis.json.encode({ Username = cfg.username, Pw = cfg.password })
+  local response = raw_request("/Users/AuthenticateByName", "POST", body, client_auth_header())
+  local data = decode_response(response)
+  if type(data) ~= "table" then error("Jellyfin вернул некорректный результат авторизации") end
+  save_auth(data)
+  return data
+end
+
+local function ensure_authenticated()
+  if cfg.auth_mode == "api_key" then
+    if cfg.api_key == "" then error("Укажите API-ключ Jellyfin в настройках плагина") end
+    return
+  end
+  if cfg.auth_mode ~= "password" and cfg.auth_mode ~= "quick_connect" then
+    error("Неизвестный способ авторизации Jellyfin")
+  end
+  if cfg.token ~= "" then return end
+  if cfg.auth_mode == "password" then
+    authenticate_password()
+    return
+  end
+  error("Сначала подключитесь через Quick Connect и подтвердите код в Jellyfin.")
+end
+
+local function request(path)
+  ensure_authenticated()
+  local response = raw_request(path, "GET", nil, auth_header())
+  local data = decode_response(response)
+  if type(data) ~= "table" then error("Jellyfin вернул некорректный JSON") end
+  return data
+end
+
+local function cancel_quick_connect_timer()
+  if quick_connect.timer then
+    pcall(jarvis.timers.cancel, quick_connect.timer)
+    quick_connect.timer = nil
+  end
+end
+
+local function poll_quick_connect()
+  if quick_connect.secret == "" then
+    cancel_quick_connect_timer()
+    return false
+  end
+  if jarvis.now() - quick_connect.started_at > 600000 then
+    quick_connect.secret = ""
+    quick_connect.code = ""
+    cancel_quick_connect_timer()
+    jarvis.status("Jellyfin Quick Connect: срок действия кода истёк")
+    return false
+  end
+
+  local response = raw_request("/QuickConnect/Connect?Secret=" .. encode(quick_connect.secret), "GET", nil, nil)
+  local data = decode_response(response)
+  if type(data) ~= "table" then error("Некорректный ответ Quick Connect") end
+  if data.Authenticated ~= true then return false end
+
+  local secret = trim(data.Secret) ~= "" and trim(data.Secret) or quick_connect.secret
+  local body = jarvis.json.encode({ Secret = secret })
+  local auth_response = raw_request(
+    "/Users/AuthenticateWithQuickConnect", "POST", body, client_auth_header()
+  )
+  local auth_data = decode_response(auth_response)
+  local user = save_auth(auth_data)
+  quick_connect.secret = ""
+  quick_connect.code = ""
+  cancel_quick_connect_timer()
+  local name = trim(user.Name)
+  jarvis.status(name ~= "" and ("Jellyfin подключён: " .. name) or "Jellyfin подключён")
+  return true
+end
+
+local function begin_quick_connect()
+  if cfg.auth_mode ~= "quick_connect" then
+    error("Выберите «Quick Connect» в способе авторизации")
+  end
+  local enabled_response = raw_request("/QuickConnect/Enabled", "GET", nil, nil)
+  local enabled = decode_response(enabled_response)
+  if enabled ~= true then
+    error("Quick Connect выключен на сервере Jellyfin. Включите его в панели управления сервера.")
+  end
+
+  local response = raw_request("/QuickConnect/Initiate", "POST", "{}", client_auth_header())
+  if not response.ok and (response.status == 404 or response.status == 405) then
+    response = raw_request("/QuickConnect/Initiate", "GET", nil, client_auth_header())
+  end
+  local data = decode_response(response)
+  if type(data) ~= "table" or trim(data.Secret) == "" or trim(data.Code) == "" then
+    error("Jellyfin не вернул код Quick Connect")
+  end
+
+  cancel_quick_connect_timer()
+  quick_connect.secret = trim(data.Secret)
+  quick_connect.code = trim(data.Code)
+  quick_connect.started_at = jarvis.now()
+  quick_connect.timer = jarvis.timers.every(5000, function()
+    local ok, result = pcall(poll_quick_connect)
+    if not ok then
+      log_safe("Ошибка проверки Jellyfin Quick Connect: " .. tostring(result))
+      jarvis.status("Jellyfin Quick Connect: ошибка проверки, повторяю")
+    elseif result == false and quick_connect.secret ~= "" then
+      jarvis.status("Jellyfin Quick Connect: ожидает подтверждения, код " .. quick_connect.code)
+    end
+  end)
+  jarvis.status("Jellyfin Quick Connect: ожидает подтверждения, код " .. quick_connect.code)
+  return {
+    message = "Код Quick Connect: " .. quick_connect.code
+      .. ". Откройте Jellyfin на телефоне или компьютере, перейдите в Настройки → Quick Connect и подтвердите этот код. Плагин проверяет подтверждение автоматически."
+  }
+end
 local function duration_of(item)
   return math.max(0, math.floor((tonumber(item.RunTimeTicks) or 0) / 10000000))
 end
