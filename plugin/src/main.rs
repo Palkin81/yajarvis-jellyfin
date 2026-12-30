@@ -290,6 +290,11 @@ impl JellyfinPlugin {
                 let state = self.inner.state();
                 Ok(json!({"value": state, "state": state}))
             }
+            "search" => {
+                let query = args.get("query").or_else(|| args.get("q")).and_then(Value::as_str).unwrap_or("");
+                let results = self.inner.client()?.search(query).await?;
+                Ok(json!({"value": results, "state": self.inner.state()}))
+            }
             "library" => {
                 let playlists = self.inner.client()?.playlists().await?;
                 Ok(json!({"value": {"playlists": playlists, "albums": [], "artists": [], "liked": false}, "state": self.inner.state()}))

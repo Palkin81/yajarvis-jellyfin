@@ -217,6 +217,47 @@ impl JellyfinClient {
         Ok(tracks)
     }
 
+    pub async fn search(&self, query: &str) -> Result<Value, String> {
+        let term = query.trim();
+        if term.is_empty() { return Err("Введите запрос для поиска в Jellyfin.".into()); }
+        if term.len() > 200 { return Err("Запрос поиска слишком длинный.".into()); }
+        let user_id = self.require_user_id()?.to_owned();
+        let mut url = self.endpoint("/Search/Hints")?;
+        url.query_pairs_mut()
+            .append_pair("SearchTerm", term)
+            .append_pair("IncludeItemTypes", "Audio,MusicAlbum,MusicArtist")
+            .append_pair("Limit", "50")
+            .append_pair("UserId", &user_id);
+        let data = self.auth_json(self.http.get(url)).await?;
+        let hints = data.get("SearchHints").and_then(Value::as_array)
+            .ok_or("Jellyfin не вернул результаты поиска.")?;
+        let mut tracks = Vec::new();
+        let mut albums = Vec::new();
+        let mut artists = Vec::new();
+        for item in hints {
+            let id = item.get("ItemId").and_then(Value::as_str).unwrap_or("");
+            if !Self::valid_item_id(id) { continue; }
+            let name = item.get("Name").and_then(Value::as_str).unwrap_or("");
+            let kind = item.get("Type").and_then(Value::as_str).unwrap_or("");
+            let value = json!({
+                "ID": id,
+                "Title": name,
+                "Author": item.get("AlbumArtist").and_then(Value::as_str).unwrap_or(""),
+                "Album": item.get("Album").and_then(Value::as_str).unwrap_or(""),
+                "Type": kind,
+                "Duration": item.get("RunTimeTicks").and_then(Value::as_f64).unwrap_or(0.0) / 10_000_000.0,
+                "source": "jellyfin"
+            });
+            match kind {
+                "Audio" => tracks.push(value),
+                "MusicAlbum" => albums.push(value),
+                "MusicArtist" => artists.push(value),
+                _ => {}
+            }
+        }
+        Ok(json!({"items": hints, "tracks": tracks, "albums": albums, "artists": artists}))
+    }
+
     pub async fn playlists(&self) -> Result<Vec<Value>, String> {
         let user_id = self.require_user_id()?.to_owned();
         let mut url = self.endpoint("/Playlists")?;
