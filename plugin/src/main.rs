@@ -412,6 +412,7 @@ impl JellyfinPlugin {
                     *queue = tracks.into();
                 }
                 self.inner.auto_fill.store(false, Ordering::Release);
+                if self.inner.shuffle.load(Ordering::Acquire) { self.inner.shuffle_queue(); }
                 self.inner.start();
                 let state = self.inner.state();
                 Ok(json!({"value": state["cur"], "state": state}))
@@ -555,7 +556,7 @@ impl JellyfinPlugin {
         let action = params.get("action").and_then(Value::as_str).unwrap_or("").to_owned();
         let step = params.get("step").and_then(Value::as_str).unwrap_or("").to_owned();
         let value = params.get("value").and_then(Value::as_str).unwrap_or("").to_owned();
-        match action {
+        match action.as_str() {
             "check" => {
                 let message = self.inner.client()?.check().await?;
                 Ok(json!({"message": message}))
@@ -593,7 +594,10 @@ impl JellyfinPlugin {
                 }
                 let mut password = value;
                 if password.is_empty() { password.zeroize(); return Err("Укажите пароль Jellyfin.".into()); }
-                let result = self.inner.client()?.authenticate_by_name(&username, &password).await;
+                let result = match self.inner.client() {
+                    Ok(client) => client.authenticate_by_name(&username, &password).await,
+                    Err(error) => Err(error),
+                };
                 password.zeroize();
                 let (token, user_id) = result?;
                 self.save_session(token, user_id)?;
