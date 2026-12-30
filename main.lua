@@ -1,266 +1,416 @@
 -- Jellyfin radio provider for YaJarvis 0.11.0+
 local cfg = { url = "", api_key = "" }
 local state = {
-  phase = "idle", queue = {}, track = nil, pos = 0, started_at = 0,
-  timer = nil, error = "", generation = 0
+  phase = "idle",
+  queue = {},
+  track = nil,
+  pos = 0,
+  dur = 0,
+  offset = 0,
+  audio_generation = nil,
+  poll_timer = nil,
+  consecutive_errors = 0,
+  error = "",
 }
 
-local function trim(v)
-  return tostring(v or ""):match("^%s*(.-)%s*$")
+local function trim(value)
+  return tostring(value or ""):match("^%s*(.-)%s*$")
+end
+
+local function encode(value)
+  return tostring(value or ""):gsub("([^%w%-_%.~])", function(char)
+    return string.format("%%%02X", string.byte(char))
+  end)
 end
 
 local function base_url()
   return trim(cfg.url):gsub("/+$", "")
 end
 
-local function encode(v)
-  return tostring(v or ""):gsub("([^%w%-_%.~])", function(c)
-    return string.format("%%%02X", string.byte(c))
-  end)
+local function empty_array()
+  return jarvis.json.decode("[]")
 end
 
-local function api_url(path)
-  return base_url() .. path
+local function array_or_empty(value)
+  if type(value) ~= "table" or #value == 0 then
+    return empty_array()
+  end
+  return value
+end
+
+local function apply_settings()
+  local settings = type(jarvis.settings) == "table" and jarvis.settings or {}
+  cfg.url = trim(settings.url):gsub("/+$", "")
+  cfg.api_key = trim(settings.api_key)
+end
+
+local function auth_header()
+  if base_url() == "" then error("Укажите адрес Jellyfin в настройках плагина") end
+  if cfg.api_key == "" then error("Укажите API-ключ Jellyfin в настройках плагина") end
+  return 'MediaBrowser Token="' .. cfg.api_key .. '"'
 end
 
 local function request(path)
-  if base_url() == "" then error("Укажите адрес Jellyfin в настройках плагина") end
-  if trim(cfg.api_key) == "" then error("Укажите API-ключ Jellyfin в настройках плагина") end
-  local sep = path:find("?", 1, true) and "&" or "?"
-  local response = jarvis.fetch(api_url(path .. sep .. "api_key=" .. encode(cfg.api_key)), {
+  local ok, response = pcall(jarvis.fetch, base_url() .. path, {
     method = "GET",
-    headers = { ["Accept"] = "application/json" },
-    timeout_ms = 10000
+    headers = {
+      ["Accept"] = "application/json",
+      ["Authorization"] = auth_header(),
+    },
+    timeout_ms = 10000,
   })
-  if not response or not response.ok then
-    local status = response and response.status or "нет ответа"
+  if not ok then error("Ошибка запроса Jellyfin: " .. tostring(response)) end
+  if type(response) ~= "table" or not response.ok then
+    local status = type(response) == "table" and response.status or "нет ответа"
     error("Jellyfin вернул HTTP " .. tostring(status))
   end
-  local ok, data = pcall(jarvis.json.decode, response.body or "")
-  if not ok or type(data) ~= "table" then error("Jellyfin вернул некорректный JSON") end
+  local decoded, data = pcall(jarvis.json.decode, response.body or "")
+  if not decoded or type(data) ~= "table" then
+    error("Jellyfin вернул некорректный JSON")
+  end
   return data
 end
 
 local function duration_of(item)
-  local ticks = tonumber(item.RunTimeTicks) or 0
-  return math.max(0, math.floor(ticks / 10000000))
+  return math.max(0, math.floor((tonumber(item.RunTimeTicks) or 0) / 10000000))
 end
 
 local function parse_items(data)
-  local out = {}
-  if type(data.Items) ~= "table" then return out end
+  local result = {}
+  if type(data.Items) ~= "table" then return result end
   for _, item in ipairs(data.Items) do
     if type(item) == "table" and trim(item.Id) ~= "" then
       local artists = type(item.Artists) == "table" and item.Artists or {}
-      local artist = type(artists[1]) == "table" and artists[1].Name or item.AlbumArtist
-      out[#out + 1] = {
+      local artist = type(artists[1]) == "string" and artists[1] or item.AlbumArtist
+      result[#result + 1] = {
         ID = tostring(item.Id),
         Title = trim(item.Name) ~= "" and trim(item.Name) or "Без названия",
         Author = trim(artist),
         Album = trim(item.Album),
-        Duration = duration_of(item)
+        Art = "",
+        Url = "",
+        Duration = duration_of(item),
       }
     end
   end
-  return out
+  return result
 end
 
 local function fetch_random()
   local data = request("/Items?IncludeItemTypes=Audio&Recursive=true&SortBy=Random&Limit=50&Fields=RunTimeTicks,Genres,Album,Artists,AlbumArtist")
-  local items = parse_items(data)
-  if #items == 0 then error("В медиатеке Jellyfin не найдены аудиотреки") end
-  return items
+  local tracks = parse_items(data)
+  if #tracks == 0 then error("В медиатеке Jellyfin не найдены аудиотреки") end
+  return tracks
 end
 
-local function cancel_timer()
-  if state.timer then
-    pcall(jarvis.timers.cancel, state.timer)
-    state.timer = nil
+local function fill_queue()
+  if #state.queue >= 25 then return end
+  local tracks = fetch_random()
+  local seen = {}
+  for _, track in ipairs(state.queue) do seen[track.ID] = true end
+  if state.track then seen[state.track.ID] = true end
+  for _, track in ipairs(tracks) do
+    if not seen[track.ID] and #state.queue < 50 then
+      seen[track.ID] = true
+      state.queue[#state.queue + 1] = track
+    end
   end
 end
 
-local function stream_url(track)
-  return api_url("/Audio/" .. encode(track.ID) .. "/universal?UserId=&Container=mp3&api_key=" .. encode(cfg.api_key))
+local function stream_url(track, offset)
+  local query = "audioCodec=mp3&ApiKey=" .. encode(cfg.api_key)
+  local ticks = math.max(0, math.floor((tonumber(offset) or 0) * 10000000))
+  if ticks > 0 then query = query .. "&StartTimeTicks=" .. tostring(ticks) end
+  return base_url() .. "/Audio/" .. encode(track.ID) .. "/stream.mp3?" .. query
 end
 
-local function arm_next(duration, generation)
-  cancel_timer()
-  if duration > 0 then
-    state.timer = jarvis.timers.after(math.max(1000, duration * 1000 + 500), function()
-      if state.generation == generation and state.phase == "playing" then
-        local ok, err = pcall(function() next_track(true) end)
-        if not ok then
-          state.error = tostring(err)
-          state.phase = "idle"
-          jarvis.log("Jellyfin: " .. state.error)
-        end
-      end
-    end)
+local function stop_audio()
+  if jarvis.audio and jarvis.audio.stop then
+    pcall(jarvis.audio.stop)
   end
+  state.audio_generation = nil
 end
 
-local function play_track(track, offset)
-  cancel_timer()
-  state.generation = state.generation + 1
+local function reset_playback()
+  stop_audio()
+  state.phase = "idle"
+  state.track = nil
+  state.pos = 0
+  state.dur = 0
+  state.offset = 0
+end
+
+local function start_track(track, offset)
+  offset = math.max(0, tonumber(offset) or 0)
   state.track = track
-  state.pos = math.max(0, tonumber(offset) or 0)
-  state.started_at = jarvis.now()
-  state.phase = "playing"
+  state.offset = offset
+  state.pos = offset
+  state.dur = tonumber(track.Duration) or 0
+  state.phase = "buffering"
   state.error = ""
-  local ok, result = pcall(jarvis.audio.play, stream_url(track), {
-    start_sec = state.pos,
-    duration = math.max(0, (track.Duration or 0) - state.pos)
+
+  local ok, result = pcall(jarvis.audio.play, stream_url(track, offset), {
+    duration = math.max(0, state.dur - offset),
   })
   if not ok then
     state.phase = "idle"
     state.error = tostring(result)
     error(result)
   end
-  arm_next(math.max(0, (track.Duration or 0) - state.pos), state.generation)
+  if type(result) == "table" then
+    state.audio_generation = tonumber(result.generation)
+  end
   return track
 end
 
-function next_track(autofill)
-  if #state.queue == 0 and autofill then
-    local fresh = fetch_random()
-    for _, item in ipairs(fresh) do
-      if not state.track or item.ID ~= state.track.ID then
-        state.queue[#state.queue + 1] = item
-        if #state.queue >= 50 then break end
-      end
-    end
-  end
+local function next_track(autofill)
+  if #state.queue == 0 and autofill then fill_queue() end
   local track = table.remove(state.queue, 1)
   if not track then
-    state.phase = "idle"
-    state.track = nil
-    cancel_timer()
+    reset_playback()
     return nil
   end
-  return play_track(track, 0)
-end
-
-local function fill_queue()
-  if #state.queue >= 25 then return end
-  local fresh = fetch_random()
-  local seen = {}
-  for _, t in ipairs(state.queue) do seen[t.ID] = true end
-  if state.track then seen[state.track.ID] = true end
-  for _, t in ipairs(fresh) do
-    if not seen[t.ID] and #state.queue < 50 then
-      seen[t.ID] = true
-      state.queue[#state.queue + 1] = t
-    end
-  end
+  return start_track(track, 0)
 end
 
 local function current_position()
-  if state.phase == "playing" then
-    return state.pos + math.max(0, math.floor((jarvis.now() - state.started_at) / 1000))
+  if state.phase == "playing" or state.phase == "buffering" then
+    local ok, audio_state = pcall(jarvis.audio.state)
+    if ok and type(audio_state) == "table"
+      and (state.audio_generation == nil or tonumber(audio_state.generation) == state.audio_generation) then
+      local relative = tonumber(audio_state.pos)
+      if relative then state.pos = state.offset + math.max(0, relative) end
+      local duration = tonumber(audio_state.dur)
+      if duration and duration > 0 then state.dur = math.max(state.dur, state.offset + duration) end
+    end
   end
-  return state.pos
+  return math.max(0, tonumber(state.pos) or 0)
 end
 
-local function snapshot()
+local function remote_state()
   local active = state.track ~= nil and state.phase ~= "idle"
+  local track = active and state.track or {
+    ID = "", Title = "", Author = "", Album = "", Art = "", Url = "", Duration = 0
+  }
+  local status
+  if state.error ~= "" then
+    status = state.error
+  elseif state.phase == "paused" then
+    status = "На паузе «" .. track.Title .. "»"
+  elseif state.phase == "playing" or state.phase == "buffering" then
+    status = "Играет «" .. track.Title .. "»"
+  else
+    status = "Сейчас ничего не играет"
+  end
   return {
-    playing = state.phase == "playing",
+    playing = state.phase == "playing" or state.phase == "buffering",
     active = active,
     paused = state.phase == "paused",
-    cur = active and state.track or { ID = "", Title = "", Author = "", Album = "", Duration = 0 },
+    proposal = false,
+    personal_search = false,
+    ["repeat"] = false,
+    cur = track,
     pos = active and current_position() or 0,
-    status = state.error ~= "" and state.error or (state.phase == "paused" and "На паузе" or (active and ("Играет «" .. state.track.Title .. "»") or "Сейчас ничего не играет"))
+    status = status,
+  }
+end
+
+local function build_snapshot()
+  local active = state.track ~= nil and state.phase ~= "idle"
+  local next_tracks = {}
+  for _, track in ipairs(state.queue) do
+    next_tracks[#next_tracks + 1] = track
+    if #next_tracks >= 50 then break end
+  end
+  local track = active and state.track or {
+    ID = "", Title = "", Author = "", Album = "", Art = "", Url = "", Duration = 0
+  }
+  return {
+    source = "jellyfin",
+    source_name = "Jellyfin",
+    playing = state.phase == "playing" or state.phase == "buffering",
+    paused = state.phase == "paused",
+    loading = state.phase == "buffering",
+    track = track,
+    album = active and track.Album or "",
+    cover = active and track.Art or "",
+    link = active and track.Url or "",
+    pos = active and current_position() or 0,
+    dur = active and state.dur or 0,
+    next = array_or_empty(next_tracks),
+    queue = #state.queue,
+    wave = false,
+    can_reorder = false,
+    repeat_mode = "off",
+    radio = true,
+    ["repeat"] = false,
+    can_like = false,
+    liked_ids = empty_array(),
+    history = empty_array(),
+    error = state.error,
   }
 end
 
 local function reply(value)
-  return { state = snapshot(), value = value }
+  return { state = remote_state(), value = value }
+end
+
+local function handle_audio_error(message)
+  state.error = trim(message) ~= "" and trim(message) or "Ошибка воспроизведения"
+  state.consecutive_errors = state.consecutive_errors + 1
+  jarvis.log("Jellyfin: " .. state.error)
+  if state.consecutive_errors >= 3 then
+    state.queue = {}
+    reset_playback()
+    state.error = "Воспроизведение остановлено после трёх ошибок подряд: " .. state.error
+    return
+  end
+  local ok, err = pcall(next_track, true)
+  if not ok then
+    reset_playback()
+    state.error = tostring(err)
+  end
+end
+
+local function poll_audio()
+  if state.phase ~= "playing" and state.phase ~= "buffering" then return end
+  if not jarvis.audio or not jarvis.audio.state then return end
+
+  local ok, audio_state = pcall(jarvis.audio.state)
+  if not ok or type(audio_state) ~= "table" then
+    handle_audio_error(ok and "Аудиодвижок вернул некорректное состояние" or audio_state)
+    return
+  end
+  if state.audio_generation ~= nil and tonumber(audio_state.generation) ~= state.audio_generation then
+    return
+  end
+
+  local relative_pos = tonumber(audio_state.pos)
+  if relative_pos then state.pos = state.offset + math.max(0, relative_pos) end
+  local duration = tonumber(audio_state.dur)
+  if duration and duration > 0 then state.dur = math.max(state.dur, state.offset + duration) end
+
+  local audio_error = trim(audio_state.error)
+  if audio_error ~= "" then
+    handle_audio_error(audio_error)
+  elseif audio_state.playing or audio_state.buffering then
+    state.phase = audio_state.buffering and "buffering" or "playing"
+    state.consecutive_errors = 0
+  elseif audio_state.ended then
+    state.consecutive_errors = 0
+    local ok_next, err = pcall(next_track, true)
+    if not ok_next then
+      reset_playback()
+      state.error = tostring(err)
+    end
+  end
+end
+
+local function on_tick()
+  local ok, err = pcall(poll_audio)
+  if not ok then
+    reset_playback()
+    state.error = tostring(err)
+    jarvis.log("Jellyfin: " .. state.error)
+  end
 end
 
 function init()
-  state.phase = "idle"
+  apply_settings()
+  if state.poll_timer then pcall(jarvis.timers.cancel, state.poll_timer) end
+  state.poll_timer = jarvis.timers.every(1000, on_tick)
 end
 
-function configure(settings)
-  settings = type(settings) == "table" and settings or {}
-  if trim(settings.url) ~= "" then cfg.url = trim(settings.url) end
-  if trim(settings.api_key) ~= "" then cfg.api_key = trim(settings.api_key) end
+function configure()
+  -- YaJarvis обновляет jarvis.settings до вызова configure.
+  apply_settings()
 end
 
-function panel_action(req)
+function stop()
+  if state.poll_timer then
+    pcall(jarvis.timers.cancel, state.poll_timer)
+    state.poll_timer = nil
+  end
+  reset_playback()
+end
+
+function volume(req)
   req = type(req) == "table" and req or {}
-  if trim(req.action) ~= "check" then error("Неизвестное действие") end
-  local data = request("/System/Info/Public")
-  local name = trim(data.ServerName)
-  return { message = name ~= "" and ("Связь с Jellyfin установлена: " .. name) or "Связь с Jellyfin установлена." }
+  local value = tonumber(req.v)
+  if value and jarvis.audio and jarvis.audio.set_gain then
+    jarvis.audio.set_gain(math.max(0, math.min(1, value)))
+  end
+  return true
 end
 
 function music(req)
   req = type(req) == "table" and req or {}
   local op = trim(req.op)
   local args = type(req.args) == "table" and req.args or {}
-  if op == "state" then return reply(snapshot()) end
-  if op == "play" then
-    if #state.queue == 0 then fill_queue() end
-    local t = next_track(false)
-    return reply(t)
+
+  if op == "state" then
+    return reply(remote_state())
+  elseif op == "snapshot" then
+    return reply(build_snapshot())
+  elseif op == "play" then
+    if state.phase == "paused" and state.track then
+      start_track(state.track, state.pos)
+    elseif state.phase == "idle" then
+      fill_queue()
+      next_track(false)
+    end
+    return reply(state.track)
   elseif op == "pause" then
-    if state.phase == "playing" then
+    if state.phase == "playing" or state.phase == "buffering" then
       state.pos = current_position()
-      cancel_timer()
-      jarvis.audio.stop()
+      stop_audio()
       state.phase = "paused"
     end
-    return reply(snapshot())
+    return reply(remote_state())
   elseif op == "resume" then
-    if state.phase == "paused" and state.track then play_track(state.track, state.pos) end
-    return reply(snapshot())
+    if state.phase == "paused" and state.track then start_track(state.track, state.pos) end
+    return reply(remote_state())
   elseif op == "stop" then
-    cancel_timer()
-    jarvis.audio.stop()
-    state.phase, state.track, state.queue = "idle", nil, {}
-    state.pos = 0
-    return reply(snapshot())
+    state.queue = {}
+    reset_playback()
+    state.error = ""
+    state.consecutive_errors = 0
+    return reply(remote_state())
   elseif op == "next" then
     return reply(next_track(true))
   elseif op == "volume" then
-    local value = tonumber(args.v or args.volume)
-    if value and jarvis.audio and jarvis.audio.set_gain then jarvis.audio.set_gain(value) end
-    return reply(value)
+    volume(args)
+    return reply(tonumber(args.v or args.volume))
   end
   error("Операция не поддерживается: " .. op)
 end
 
-function volume(req)
-  req = type(req) == "table" and req or {}
-  local value = tonumber(req.v)
-  if value and jarvis.audio and jarvis.audio.set_gain then jarvis.audio.set_gain(value) end
-  return true
-end
-
 function command(text)
   local phrase = jarvis.norm(tostring(text or ""))
-  if phrase == "включи джеллифин" or phrase == "включи радио из медиатеки" then
-    local ok, err = pcall(function()
-      fill_queue()
-      next_track(false)
-    end)
-    if not ok then
-      state.error = tostring(err)
-      state.phase = "idle"
-      return "Не удалось запустить радио Jellyfin: " .. state.error
-    end
-    return "Включаю радио из медиатеки Jellyfin."
+  if phrase ~= "включи джеллифин" and phrase ~= "включи радио из медиатеки" then
+    return nil
   end
-  return nil
+  local ok, err = pcall(function()
+    if #state.queue == 0 then fill_queue() end
+    next_track(false)
+  end)
+  if not ok then
+    reset_playback()
+    state.error = tostring(err)
+    return "Не удалось запустить радио Jellyfin: " .. state.error
+  end
+  return "Включаю радио из медиатеки Jellyfin."
 end
 
-function stop()
-  cancel_timer()
-  if jarvis.audio then jarvis.audio.stop() end
-  state.phase = "idle"
-  state.track = nil
-  state.queue = {}
+function panel_action(req)
+  req = type(req) == "table" and req or {}
+  if trim(req.action) ~= "check" then error("Неизвестное действие") end
+  local data = request("/System/Info")
+  local name = trim(data.ServerName)
+  return {
+    message = name ~= "" and ("Связь с Jellyfin установлена: " .. name)
+      or "Связь с Jellyfin установлена."
+  }
 end
 
 return {
@@ -270,5 +420,5 @@ return {
   music = music,
   volume = volume,
   command = command,
-  panel_action = panel_action
+  panel_action = panel_action,
 }

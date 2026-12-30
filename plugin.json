@@ -1,13 +1,15 @@
 {
   "id": "jellyfin",
   "name": "Jellyfin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Радио из случайных треков всей медиатеки Jellyfin.",
   "author": "Palkin81",
   "homepage": "https://github.com/Palkin81/yajarvis-jellyfin",
   "kind": "lua",
   "main": "main.lua",
   "api": 1,
+  "category": "media",
+  "icon": "radio",
   "provides": ["music", "commands"],
   "permissions": ["network", "commands", "timers"],
   "network_allow": [
