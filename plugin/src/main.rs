@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 use std::path::PathBuf;
+use std::io::Write;
 use zeroize::Zeroize;
 
 #[derive(Clone)]
@@ -529,10 +530,15 @@ impl JellyfinPlugin {
         let path = self.inner.data_dir.join("auth.json");
         let temp = self.inner.data_dir.join("auth.json.tmp");
         let bytes = serde_json::to_vec(&data).map_err(|_| "Не удалось сохранить авторизацию Jellyfin.".to_owned())?;
-        std::fs::write(&temp, bytes).map_err(|_| "Не удалось сохранить авторизацию Jellyfin.".to_owned())?;
         #[cfg(unix)] {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true)
+                .mode(0o600).open(&temp)
+                .map_err(|_| "Не удалось создать защищённое хранилище авторизации Jellyfin.".to_owned())?;
+            file.write_all(&bytes).map_err(|_| "Не удалось сохранить авторизацию Jellyfin.".to_owned())?;
+        }
+        #[cfg(not(unix))] {
+            std::fs::write(&temp, bytes).map_err(|_| "Не удалось сохранить авторизацию Jellyfin.".to_owned())?;
         }
         std::fs::rename(&temp, &path).map_err(|_| "Не удалось сохранить авторизацию Jellyfin.".to_owned())?;
         if let Ok(mut config) = self.inner.config.write() {

@@ -105,6 +105,7 @@ impl JellyfinClient {
 
     async fn auth_json(&self, request: reqwest::RequestBuilder) -> Result<Value, String> {
         let response = request
+            .timeout(std::time::Duration::from_secs(15))
             .header(AUTHORIZATION, self.authorization()?)
             .header("Accept", "application/json")
             .send().await.map_err(|_| "Не удалось связаться с сервером Jellyfin.".to_owned())?;
@@ -126,11 +127,13 @@ impl JellyfinClient {
     pub async fn quick_connect_initiate(&self) -> Result<(String, String), String> {
         let url = self.endpoint("/QuickConnect/Initiate")?;
         let mut response = self.http.post(url.clone())
+            .timeout(std::time::Duration::from_secs(15))
             .header(AUTHORIZATION, self.authorization()?)
             .header("Accept", "application/json")
             .send().await.map_err(|_| "Не удалось начать Quick Connect в Jellyfin.".to_owned())?;
         if response.status().as_u16() == 404 || response.status().as_u16() == 405 {
             response = self.http.get(url)
+                .timeout(std::time::Duration::from_secs(15))
                 .header(AUTHORIZATION, self.authorization()?)
                 .header("Accept", "application/json")
                 .send().await.map_err(|_| "Не удалось начать Quick Connect в Jellyfin.".to_owned())?;
