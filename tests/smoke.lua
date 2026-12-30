@@ -389,7 +389,10 @@ assert_contains(password_auth_call.options.headers.Authorization, 'MediaBrowser 
 assert_equal(fetch_calls[#fetch_calls].options.headers.Authorization, 'MediaBrowser Token="password-token"', "password access token used for API")
 assert_equal(store_data.jellyfin_auth.user_id, "password-user", "authenticated user ID persisted")
 assert_true(not last_status:find("secret-password", 1, true), "password leaked into plugin status")
-print("PASS: username/password login stores token and authenticated User ID")
+plugin.music({ op = "play" })
+assert_contains(play_calls[#play_calls].url, "ApiKey=password-token", "password token is used in audio stream URL")
+plugin.stop()
+print("PASS: username/password login stores token, User ID and authenticates audio stream")
 
 -- Quick Connect obtains a temporary code, polls for approval, then exchanges the approved secret.
 jarvis.settings = {
