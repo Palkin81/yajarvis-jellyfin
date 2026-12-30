@@ -304,7 +304,7 @@ assert_equal(plugin.music({ op = "playlist_items", args = { id = "album:album-1"
 assert_equal(plugin.music({ op = "playlist_items", args = { id = "artist:artist-1" } }).value.items[2].ID, "track-2", "artist items")
 assert_equal(plugin.music({ op = "playlist_items", args = { id = "liked" } }).value.title, "Мне нравится", "favorite items")
 local before_collection_play = #play_calls
-plugin.music({ op = "play_playlist", args = { id = "playlist-1", index = 1 } })
+plugin.music({ op = "play_playlist", args = { id = "playlist-1", index = 0 } })
 assert_equal(#play_calls, before_collection_play + 1, "playlist playback starts selected item")
 assert_contains(play_calls[#play_calls].url, "/Audio/track-2/stream.mp3", "playlist starts at selected index")
 assert_equal(plugin.music({ op = "snapshot" }).value.next[1].ID, "track-1", "playlist queues remaining items")
