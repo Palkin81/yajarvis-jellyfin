@@ -1,0 +1,84 @@
+{
+  "id": "jellyfin",
+  "name": "Jellyfin",
+  "version": "0.3.0",
+  "description": "Медиатека Jellyfin с авторизацией по API-ключу, паролю или Quick Connect.",
+  "author": "Palkin81",
+  "homepage": "https://github.com/Palkin81/yajarvis-jellyfin",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "media",
+  "icon": "radio",
+  "provides": ["music", "commands"],
+  "permissions": ["network", "commands", "timers", "storage"],
+  "network_allow": [
+    "192.168.0.0/16",
+    "10.0.0.0/8",
+    "172.16.0.0/12"
+  ],
+  "min_core": "0.11.0",
+  "settings": [
+    {
+      "key": "url",
+      "label": "Адрес Jellyfin",
+      "type": "text",
+      "required": true
+    },
+    {
+      "key": "auth_mode",
+      "label": "Способ авторизации",
+      "type": "select",
+      "options": ["api_key", "password", "quick_connect"],
+      "option_labels": {
+        "api_key": "API-ключ",
+        "password": "Логин и пароль",
+        "quick_connect": "Quick Connect"
+      },
+      "default": "api_key",
+      "required": true,
+      "hint": "Выберите способ входа в Jellyfin. API-ключ сохранён как режим по умолчанию для совместимости."
+    },
+    {
+      "key": "api_key",
+      "label": "API-ключ Jellyfin",
+      "type": "password",
+      "required": false,
+      "hint": "Используется только при способе авторизации «API-ключ»."
+    },
+    {
+      "key": "username",
+      "label": "Логин Jellyfin",
+      "type": "text",
+      "required": false
+    },
+    {
+      "key": "password",
+      "label": "Пароль Jellyfin",
+      "type": "password",
+      "required": false,
+      "hint": "Используется только при способе «Логин и пароль». Плагин не записывает пароль в собственное хранилище."
+    },
+    {
+      "key": "user_id",
+      "label": "User ID Jellyfin (необязательно)",
+      "type": "text",
+      "required": false,
+      "hint": "Нужен для плейлистов и избранного. Если на сервере один пользователь, плагин определит ID автоматически. Для нескольких пользователей нажмите «Показать пользователей» и вставьте нужный ID."
+    }
+  ],
+  "actions": [
+    {
+      "id": "check",
+      "label": "Проверить связь"
+    },
+    {
+      "id": "users",
+      "label": "Показать пользователей"
+    },
+    {
+      "id": "quick-connect",
+      "label": "Подключить через Quick Connect"
+    }
+  ]
+}
