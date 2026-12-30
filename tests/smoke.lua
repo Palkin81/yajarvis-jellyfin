@@ -362,7 +362,6 @@ print("PASS: Jellyfin library, playlists, albums, artists, favorites and collect
 plugin.stop()
 assert_true(timer_cancelled, "poll timer cancelled on stop")
 print("PASS: stop cancels polling timer")
-print("PASS: stop cancels polling timer")
 
 -- Username/password authentication exchanges credentials for an access token.
 jarvis.settings = {
@@ -424,5 +423,18 @@ local quick_check = plugin.panel_action({ action = "check" })
 assert_contains(quick_check.message, "Test Jellyfin", "Quick Connect authenticated connection check")
 assert_equal(fetch_calls[#fetch_calls].options.headers.Authorization, 'MediaBrowser Token="quick-token"', "Quick Connect access token used for API")
 print("PASS: Quick Connect code, approval polling and token exchange")
+
+-- A fresh Lua plugin instance restores the saved token without another login.
+local auth_calls_before_reload = #fetch_calls
+local reloaded_plugin = dofile("main.lua")
+reloaded_plugin.init()
+local reload_check = reloaded_plugin.panel_action({ action = "check" })
+assert_contains(reload_check.message, "Test Jellyfin", "restored Quick Connect session")
+assert_equal(fetch_calls[#fetch_calls].options.headers.Authorization, 'MediaBrowser Token="quick-token"', "restored token used after plugin restart")
+for i = auth_calls_before_reload + 1, #fetch_calls do
+  assert_true(not fetch_calls[i].url:find("/Users/Authenticate", 1, true), "plugin restart must not authenticate again")
+end
+reloaded_plugin.stop()
+print("PASS: saved AccessToken and User ID survive plugin restart")
 print("All Jellyfin contract tests passed.")
 
