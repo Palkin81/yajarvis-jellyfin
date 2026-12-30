@@ -1,7 +1,7 @@
 {
   "id": "jellyfin",
   "name": "Jellyfin",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Радио из случайных треков всей медиатеки Jellyfin.",
   "author": "Palkin81",
   "homepage": "https://github.com/Palkin81/yajarvis-jellyfin",
