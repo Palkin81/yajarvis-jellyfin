@@ -21,6 +21,10 @@ local play_calls = {}
 local timer_callback
 local timer_interval
 local timer_cancelled = false
+local quick_timer_callback
+local quick_timer_cancelled = false
+local store_data = {}
+local last_status = ""
 local log_messages = {}
 local fail_next_audio_play = false
 local audio_generation = 0
@@ -35,10 +39,20 @@ local tracks = {
 }
 
 jarvis = {
-  settings = { url = "http://jellyfin.example.invalid:8096/", api_key = "test-key" },
+  settings = { url = "http://jellyfin.example.invalid:8096/", api_key = "test-key", auth_mode = "api_key" },
   fetch = function(url, options)
     fetch_calls[#fetch_calls + 1] = { url = url, options = options }
-    if url:find("/System/Info", 1, true) then
+    if url:find("/Users/AuthenticateByName", 1, true) then
+      return { ok = true, status = 200, body = "password-auth" }
+    elseif url:find("/QuickConnect/Enabled", 1, true) then
+      return { ok = true, status = 200, body = "quick-enabled" }
+    elseif url:find("/QuickConnect/Initiate", 1, true) then
+      return { ok = true, status = 200, body = "quick-init" }
+    elseif url:find("/QuickConnect/Connect", 1, true) then
+      return { ok = true, status = 200, body = "quick-authorized" }
+    elseif url:find("/Users/AuthenticateWithQuickConnect", 1, true) then
+      return { ok = true, status = 200, body = "quick-auth" }
+    elseif url:find("/System/Info", 1, true) then
       return { ok = true, status = 200, body = "system-info" }
     elseif url:match("/Users$") then
       return { ok = true, status = 200, body = "users" }
@@ -62,8 +76,23 @@ jarvis = {
     return { ok = true, status = 200, body = "items" }
   end,
   json = {
+    encode = function(value)
+      if value.Username then return "password-auth:" .. value.Username .. ":" .. value.Pw end
+      if value.Secret then return "quick-auth:" .. value.Secret end
+      error("unexpected JSON encode")
+    end,
     decode = function(body)
-      if body == "[]" then
+      if body == "quick-enabled" then
+        return true
+      elseif body == "quick-init" then
+        return { Code = "ABC123", Secret = "pending-secret" }
+      elseif body == "quick-authorized" then
+        return { Authenticated = true, Secret = "approved-secret" }
+      elseif body == "password-auth" then
+        return { AccessToken = "password-token", User = { Id = "password-user", Name = "Password User" } }
+      elseif body == "quick-auth" then
+        return { AccessToken = "quick-token", User = { Id = "quick-user", Name = "Quick User" } }
+      elseif body == "[]" then
         decoded_empty_arrays = decoded_empty_arrays + 1
         return {}
       elseif body == "system-info" then
@@ -112,15 +141,33 @@ jarvis = {
   },
   timers = {
     every = function(ms, callback)
+      if ms == 5000 then
+        quick_timer_callback = callback
+        return "quick-timer"
+      end
       timer_interval = ms
       timer_callback = callback
       return "poll-timer"
     end,
     cancel = function(id)
-      assert_equal(id, "poll-timer")
-      timer_cancelled = true
+      if id == "poll-timer" then
+        timer_cancelled = true
+      elseif id == "quick-timer" then
+        quick_timer_cancelled = true
+      else
+        error("unexpected timer id: " .. tostring(id))
+      end
     end,
   },
+  store = {
+    get = function(key) return store_data[key] end,
+    set = function(key, value)
+      store_data[key] = value
+      return true
+    end,
+  },
+  now = function() return 1700000000000 end,
+  status = function(value) last_status = tostring(value) end,
   norm = function(value) return tostring(value or ""):lower() end,
   log = function(message) log_messages[#log_messages + 1] = tostring(message) end,
 }
@@ -315,4 +362,67 @@ print("PASS: Jellyfin library, playlists, albums, artists, favorites and collect
 plugin.stop()
 assert_true(timer_cancelled, "poll timer cancelled on stop")
 print("PASS: stop cancels polling timer")
+print("PASS: stop cancels polling timer")
+
+-- Username/password authentication exchanges credentials for an access token.
+jarvis.settings = {
+  url = "http://jellyfin.example.invalid:8096/",
+  auth_mode = "password",
+  username = "test-user",
+  password = "secret-password",
+  api_key = "",
+  user_id = "",
+}
+plugin.configure()
+local password_check = plugin.panel_action({ action = "check" })
+assert_contains(password_check.message, "Test Jellyfin", "password login connection check")
+local password_auth_call
+for i = #fetch_calls, 1, -1 do
+  if fetch_calls[i].url:find("/Users/AuthenticateByName", 1, true) then
+    password_auth_call = fetch_calls[i]
+    break
+  end
+end
+assert_true(password_auth_call ~= nil, "password authentication endpoint called")
+assert_equal(password_auth_call.options.method, "POST", "password auth method")
+assert_equal(password_auth_call.options.body, "password-auth:test-user:secret-password", "password auth body")
+assert_contains(password_auth_call.options.headers.Authorization, 'MediaBrowser Client="YaJarvis"', "client auth header")
+assert_equal(fetch_calls[#fetch_calls].options.headers.Authorization, 'MediaBrowser Token="password-token"', "password access token used for API")
+assert_equal(store_data.jellyfin_auth.user_id, "password-user", "authenticated user ID persisted")
+assert_true(not last_status:find("secret-password", 1, true), "password leaked into plugin status")
+print("PASS: username/password login stores token and authenticated User ID")
+
+-- Quick Connect obtains a temporary code, polls for approval, then exchanges the approved secret.
+jarvis.settings = {
+  url = "http://jellyfin.example.invalid:8096/",
+  auth_mode = "quick_connect",
+  username = "",
+  password = "",
+  api_key = "",
+  user_id = "",
+}
+plugin.configure()
+local quick_start = plugin.panel_action({ action = "quick-connect" })
+assert_contains(quick_start.message, "ABC123", "Quick Connect code displayed")
+assert_true(type(quick_timer_callback) == "function", "Quick Connect polling timer registered")
+quick_timer_callback()
+assert_true(quick_timer_cancelled, "Quick Connect timer cancelled after approval")
+assert_equal(store_data.jellyfin_auth.token, "quick-token", "Quick Connect token persisted")
+assert_equal(store_data.jellyfin_auth.user_id, "quick-user", "Quick Connect user ID persisted")
+local quick_auth_call
+for i = #fetch_calls, 1, -1 do
+  if fetch_calls[i].url:find("/Users/AuthenticateWithQuickConnect", 1, true) then
+    quick_auth_call = fetch_calls[i]
+    break
+  end
+end
+assert_true(quick_auth_call ~= nil, "Quick Connect token exchange endpoint called")
+assert_equal(quick_auth_call.options.method, "POST", "Quick Connect exchange method")
+assert_equal(quick_auth_call.options.body, "quick-auth:approved-secret", "Quick Connect exchange uses approved secret")
+assert_contains(last_status, "Quick User", "Quick Connect completion status")
+local quick_check = plugin.panel_action({ action = "check" })
+assert_contains(quick_check.message, "Test Jellyfin", "Quick Connect authenticated connection check")
+assert_equal(fetch_calls[#fetch_calls].options.headers.Authorization, 'MediaBrowser Token="quick-token"', "Quick Connect access token used for API")
+print("PASS: Quick Connect code, approval polling and token exchange")
 print("All Jellyfin contract tests passed.")
+
