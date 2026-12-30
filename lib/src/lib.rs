@@ -33,9 +33,6 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<String, String> {
-        if self.api_key.is_empty() {
-            return Err("Укажите API-ключ Jellyfin в настройках плагина.".into());
-        }
         let parsed = url::Url::parse(&self.url).map_err(|_| "Укажите корректный адрес Jellyfin (http или https).")?;
         if !matches!(parsed.scheme(), "http" | "https")
             || parsed.host_str().is_none()
