@@ -3,6 +3,9 @@ local cfg = { url = "", api_key = "" }
 local state = {
   phase = "idle",
   queue = {},
+  prev_stack = {},
+  shuffle = false,
+  repeat_mode = "off",
   track = nil,
   pos = 0,
   dur = 0,
@@ -184,6 +187,20 @@ local function start_track(track, offset)
   return track
 end
 
+local function remember_current()
+  if state.track and state.track.ID ~= "" then
+    state.prev_stack[#state.prev_stack + 1] = state.track
+    if #state.prev_stack > 50 then table.remove(state.prev_stack, 1) end
+  end
+end
+
+local function shuffle_queue()
+  for i = #state.queue, 2, -1 do
+    local j = math.random(i)
+    state.queue[i], state.queue[j] = state.queue[j], state.queue[i]
+  end
+end
+
 local function next_track(autofill)
   if #state.queue == 0 and autofill then fill_queue() end
   local track = table.remove(state.queue, 1)
@@ -191,6 +208,7 @@ local function next_track(autofill)
     reset_playback()
     return nil
   end
+  remember_current()
   return start_track(track, 0)
 end
 
@@ -229,7 +247,7 @@ local function remote_state()
     paused = state.phase == "paused",
     proposal = false,
     personal_search = false,
-    ["repeat"] = false,
+    ["repeat"] = state.repeat_mode ~= "off",
     cur = track,
     pos = active and current_position() or 0,
     status = status,
@@ -261,10 +279,11 @@ local function build_snapshot()
     next = array_or_empty(next_tracks),
     queue = #state.queue,
     wave = false,
-    can_reorder = false,
-    repeat_mode = "off",
+    can_reorder = true,
+    repeat_mode = state.repeat_mode,
+    shuffle = state.shuffle,
     radio = true,
-    ["repeat"] = false,
+    ["repeat"] = state.repeat_mode ~= "off",
     can_like = false,
     liked_ids = empty_array(),
     history = empty_array(),
@@ -319,10 +338,21 @@ local function poll_audio()
   elseif audio_state.ended == true or (state.dur > 0 and state.pos >= state.dur - 1) then
     state.transitioned = true
     state.consecutive_errors = 0
-    local ok_next, err = pcall(next_track, true)
-    if not ok_next then
-      reset_playback()
-      state.error = redact_secret(err)
+    if state.repeat_mode == "one" and state.track then
+      local ok_repeat, err = pcall(start_track, state.track, 0)
+      if not ok_repeat then
+        reset_playback()
+        state.error = redact_secret(err)
+      end
+    else
+      if state.repeat_mode == "all" and state.track then
+        state.queue[#state.queue + 1] = state.track
+      end
+      local ok_next, err = pcall(next_track, true)
+      if not ok_next then
+        reset_playback()
+        state.error = redact_secret(err)
+      end
     end
   elseif audio_state.playing or audio_state.buffering then
     state.phase = audio_state.buffering and "buffering" or "playing"
@@ -396,12 +426,97 @@ function music(req)
     return reply(remote_state())
   elseif op == "stop" then
     state.queue = {}
+    state.prev_stack = {}
     reset_playback()
     state.error = ""
     state.consecutive_errors = 0
     return reply(remote_state())
   elseif op == "next" then
     return reply(next_track(true))
+  elseif op == "prev" then
+    local previous = table.remove(state.prev_stack)
+    if not previous then
+      if not state.track then error("Нет предыдущего трека") end
+      previous = state.track
+    else
+      if state.track then state.queue[1] = state.track end
+    end
+    return reply(start_track(previous, 0))
+  elseif op == "seek" then
+    if not state.track or state.phase == "idle" then error("Сейчас ничего не играет") end
+    local current = current_position()
+    local delta = tonumber(args.delta)
+    if delta == nil then delta = 0 end
+    local target = args.abs == true and delta or (current + delta)
+    target = math.max(0, target)
+    if state.dur > 1 then target = math.min(target, state.dur - 1) end
+    return reply(start_track(state.track, target))
+  elseif op == "repeat" then
+    local mode = trim(args.mode)
+    if mode == "" then
+      if args.on == false then mode = "off"
+      elseif args.on == true then mode = state.repeat_mode == "one" and "one" or "all"
+      else mode = state.repeat_mode == "off" and "all" or "off" end
+    end
+    if mode ~= "off" and mode ~= "one" and mode ~= "all" then error("Неверный режим повтора") end
+    state.repeat_mode = mode
+    return reply(mode)
+  elseif op == "shuffle" then
+    local on = args.on
+    if on == nil then on = not state.shuffle end
+    state.shuffle = on == true
+    if state.shuffle then shuffle_queue() end
+    return reply(state.shuffle)
+  elseif op == "queue_move" then
+    local from, to = tonumber(args.index), tonumber(args.to)
+    if not from or not to or from < 0 or to < 0 or from ~= math.floor(from) or to ~= math.floor(to)
+      or from >= #state.queue or to >= #state.queue then error("Неверная позиция очереди") end
+    local item = table.remove(state.queue, from + 1)
+    table.insert(state.queue, to + 1, item)
+    return reply(build_snapshot())
+  elseif op == "queue_remove" or op == "unqueue" then
+    local index = tonumber(args.index)
+    if not index or index < 0 or index ~= math.floor(index) or index >= #state.queue then
+      error("Неверная позиция очереди")
+    end
+    table.remove(state.queue, index + 1)
+    return reply(build_snapshot())
+  elseif op == "queue_play" then
+    local index = tonumber(args.index)
+    if not index or index < 0 or index ~= math.floor(index) or index >= #state.queue then
+      error("Неверная позиция очереди")
+    end
+    local selected = table.remove(state.queue, index + 1)
+    remember_current()
+    return reply(start_track(selected, 0))
+  elseif op == "queue_clear" then
+    state.queue = {}
+    return reply(build_snapshot())
+  elseif op == "search" then
+    local query = trim(args.query)
+    if query == "" then error("Введите поисковый запрос") end
+    local data = request("/Items?SearchTerm=" .. encode(query)
+      .. "&IncludeItemTypes=Audio&Recursive=true&Limit=50"
+      .. "&Fields=RunTimeTicks,Album,Artists,AlbumArtist")
+    return reply({ items = array_or_empty(parse_items(data)) })
+  elseif op == "play_id" then
+    local id = trim(args.id)
+    if id == "" then error("Не указан id трека") end
+    local data = request("/Items/" .. encode(id)
+      .. "?Fields=RunTimeTicks,Album,Artists,AlbumArtist")
+    local tracks = parse_items({ Items = { data } })
+    if #tracks == 0 then error("Аудиотрек не найден") end
+    remember_current()
+    return reply(start_track(tracks[1], 0))
+  elseif op == "enqueue" then
+    local id = trim(args.id)
+    if id == "" then error("Не указан id трека") end
+    local data = request("/Items/" .. encode(id)
+      .. "?Fields=RunTimeTicks,Album,Artists,AlbumArtist")
+    local tracks = parse_items({ Items = { data } })
+    if #tracks == 0 then error("Аудиотрек не найден") end
+    state.queue[#state.queue + 1] = tracks[1]
+    return reply(build_snapshot())
   elseif op == "volume" then
     volume(args)
     return reply(tonumber(args.v or args.volume))

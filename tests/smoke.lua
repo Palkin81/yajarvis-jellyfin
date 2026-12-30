@@ -40,6 +40,8 @@ jarvis = {
     fetch_calls[#fetch_calls + 1] = { url = url, options = options }
     if url:find("/System/Info", 1, true) then
       return { ok = true, status = 200, body = "system-info" }
+    elseif url:find("/Items/", 1, true) then
+      return { ok = true, status = 200, body = "single-item" }
     end
     return { ok = true, status = 200, body = "items" }
   end,
@@ -50,6 +52,8 @@ jarvis = {
         return {}
       elseif body == "system-info" then
         return { ServerName = "Test Jellyfin" }
+      elseif body == "single-item" then
+        return tracks[2]
       elseif body == "items" then
         return { Items = tracks }
       end
@@ -122,6 +126,8 @@ assert_equal(snapshot.value.track.Author, "Artist One", "Artists string-array pa
 assert_equal(snapshot.state.cur.ID, "track-1", "remote state current track")
 assert_equal(snapshot.value.source, "jellyfin", "snapshot source")
 assert_true(type(snapshot.value.next) == "table", "snapshot next array")
+assert_equal(snapshot.value.repeat_mode, "off", "initial repeat mode")
+assert_true(snapshot.value.can_reorder, "queue supports reordering")
 assert_true(decoded_empty_arrays > 0, "empty arrays must be decoded from []")
 print("PASS: stream URL, modern auth, Artists strings and snapshot contract")
 
@@ -155,6 +161,55 @@ audio_state = { playing = true, buffering = false, ended = false, pos = 3, dur =
 timer_callback()
 assert_equal(plugin.music({ op = "state" }).state.pos, 20, "offset plus decoder position")
 print("PASS: resume uses StartTimeTicks and position includes offset")
+
+audio_state = { playing = true, buffering = false, ended = false, pos = 4, dur = 23, error = "", generation = audio_generation }
+plugin.music({ op = "seek", args = { delta = 5 } })
+assert_contains(play_calls[#play_calls].url, "StartTimeTicks=260000000", "relative seek offset")
+plugin.music({ op = "seek", args = { delta = 999, abs = true } })
+assert_contains(play_calls[#play_calls].url, "StartTimeTicks=490000000", "absolute seek clamp")
+print("PASS: relative and absolute seek")
+
+plugin.music({ op = "repeat", args = { mode = "one" } })
+assert_equal(plugin.music({ op = "snapshot" }).value.repeat_mode, "one", "repeat one")
+audio_state = { playing = false, buffering = false, ended = true, pos = 49, dur = 50, error = "", generation = audio_generation }
+local repeat_count = #play_calls
+timer_callback()
+assert_equal(#play_calls, repeat_count + 1, "repeat one restarts current track")
+assert_contains(play_calls[#play_calls].url, "/Audio/track-3/stream.mp3", "repeat one current track")
+plugin.music({ op = "repeat", args = { mode = "all" } })
+assert_equal(plugin.music({ op = "snapshot" }).value.repeat_mode, "all", "repeat all")
+audio_state = { playing = false, buffering = false, ended = true, pos = 49, dur = 50, error = "", generation = audio_generation }
+local all_count = #play_calls
+timer_callback()
+assert_equal(#play_calls, all_count + 1, "repeat all advances queue")
+assert_contains(play_calls[#play_calls].url, "/Audio/track-4/stream.mp3", "repeat all next queued track")
+plugin.music({ op = "repeat", args = { mode = "off" } })
+plugin.music({ op = "shuffle", args = { on = true } })
+assert_equal(plugin.music({ op = "snapshot" }).value.shuffle, true, "shuffle enabled")
+plugin.music({ op = "shuffle", args = { on = false } })
+print("PASS: repeat modes and shuffle")
+
+plugin.music({ op = "queue_move", args = { index = 0, to = 1 } })
+local selected_id = plugin.music({ op = "snapshot" }).value.next[1].ID
+local before_queue_play = #play_calls
+plugin.music({ op = "queue_play", args = { index = 0 } })
+assert_equal(#play_calls, before_queue_play + 1, "queue selection starts stream")
+assert_contains(play_calls[#play_calls].url, "/Audio/" .. selected_id .. "/stream.mp3", "selected queue track")
+plugin.music({ op = "queue_remove", args = { index = 0 } })
+plugin.music({ op = "enqueue", args = { id = "track-2" } })
+local search = plugin.music({ op = "search", args = { query = "Track" } })
+assert_equal(search.value.items[1].ID, "track-1", "search results")
+plugin.music({ op = "play_id", args = { id = "track-2" } })
+assert_contains(play_calls[#play_calls].url, "/Audio/track-2/stream.mp3", "play selected search result")
+plugin.music({ op = "queue_clear" })
+assert_equal(plugin.music({ op = "snapshot" }).value.queue, 0, "queue clear")
+print("PASS: search, direct selection and queue controls")
+
+plugin.music({ op = "next" })
+local after_next = play_calls[#play_calls].url
+plugin.music({ op = "prev" })
+assert_true(play_calls[#play_calls].url ~= after_next, "previous restores preceding track")
+print("PASS: previous track navigation")
 
 for i = 1, 3 do
   audio_state = {
