@@ -261,9 +261,14 @@ impl JellyfinPlugin {
         let op = params["op"].as_str().unwrap_or("");
         let args = &params["args"];
         match op {
-            "state" | "snapshot" => {
+            "state" => {
                 let state = self.inner.state();
                 Ok(json!({"value": state, "state": state}))
+            }
+            "snapshot" => {
+                let snapshot = self.inner.snapshot();
+                let state = self.inner.state();
+                Ok(json!({"value": snapshot, "state": state}))
             }
             "play" => {
                 let p = self.inner.playback.lock().unwrap_or_else(|e| e.into_inner()).clone();
