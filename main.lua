@@ -322,6 +322,7 @@ local function list_users()
 end
 
 local function resolve_user_id()
+  if cfg.auth_user_id ~= "" then return cfg.auth_user_id end
   if cfg.user_id ~= "" then return cfg.user_id end
   local users = list_users()
   if #users == 1 and trim(users[1].Id) ~= "" then return tostring(users[1].Id) end
@@ -460,7 +461,7 @@ local function fill_queue()
 end
 
 local function stream_url(track, offset)
-  local query = "audioCodec=mp3&ApiKey=" .. encode(cfg.api_key)
+  local query = "audioCodec=mp3&ApiKey=" .. encode(active_token())
   local ticks = math.max(0, math.floor((tonumber(offset) or 0) * 10000000))
   if ticks > 0 then query = query .. "&StartTimeTicks=" .. tostring(ticks) end
   return base_url() .. "/Audio/" .. encode(track.ID) .. "/stream.mp3?" .. query
@@ -696,17 +697,25 @@ local function on_tick()
 end
 
 function init()
-  apply_settings()
+  apply_settings(false)
+  load_saved_auth()
   if state.poll_timer then pcall(jarvis.timers.cancel, state.poll_timer) end
   state.poll_timer = jarvis.timers.every(1000, on_tick)
 end
 
 function configure()
   -- YaJarvis обновляет jarvis.settings до вызова configure.
-  apply_settings()
+  cancel_quick_connect_timer()
+  quick_connect.secret = ""
+  quick_connect.code = ""
+  apply_settings(true)
+  load_saved_auth()
 end
 
 function stop()
+  cancel_quick_connect_timer()
+  quick_connect.secret = ""
+  quick_connect.code = ""
   if state.poll_timer then
     pcall(jarvis.timers.cancel, state.poll_timer)
     state.poll_timer = nil
@@ -917,7 +926,9 @@ end
 function panel_action(req)
   req = type(req) == "table" and req or {}
   local action = trim(req.action)
-  if action == "users" then
+  if action == "quick-connect" then
+    return begin_quick_connect()
+  elseif action == "users" then
     local users = list_users()
     local lines = {}
     for _, user in ipairs(users) do
@@ -927,8 +938,9 @@ function panel_action(req)
     end
     if #lines == 0 then return { message = "Jellyfin не вернул пользователей." } end
     return { message = "User ID Jellyfin:\n" .. table.concat(lines, "\n") }
+  elseif action ~= "check" then
+    error("Неизвестное действие")
   end
-  if action ~= "check" then error("Неизвестное действие") end
   local data = request("/System/Info")
   local name = trim(data.ServerName)
   return {
