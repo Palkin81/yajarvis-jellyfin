@@ -351,7 +351,8 @@ local function current_position()
       local relative = tonumber(audio_state.pos)
       if relative then state.pos = state.offset + math.max(0, relative) end
       local duration = tonumber(audio_state.dur)
-      if duration and duration > 0 then state.dur = math.max(state.dur, state.offset + duration) end
+      -- Jellyfin metadata is the total track duration; audio.state().dur may be only the remaining stream duration after a seek.
+      if state.dur <= 0 and duration and duration > 0 then state.dur = state.offset + duration end
     end
   end
   return math.max(0, tonumber(state.pos) or 0)
