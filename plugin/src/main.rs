@@ -141,18 +141,6 @@ async fn playback_loop(inner: Arc<Inner>, generation: u64) {
             *p = Playback { active: true, paused: false, duration: track.duration, track: Some(track.clone()), ..Playback::default() };
         }
         inner.publish().await;
-        let audio = match inner.client().and_then(|_| Ok(())) {
-            Ok(()) => inner.client().and_then(|_| Ok(())),
-            Err(e) => Err(e),
-        };
-        if let Err(error) = audio {
-            let mut p = inner.playback.lock().unwrap_or_else(|e| e.into_inner());
-            p.error = error;
-            p.active = false;
-            drop(p);
-            inner.publish().await;
-            break;
-        }
         let bytes = match inner.client() {
             Ok(client) => client.audio(&track).await,
             Err(e) => Err(e),
@@ -169,6 +157,7 @@ async fn playback_loop(inner: Arc<Inner>, generation: u64) {
             }
         };
         let mut first = true;
+        let mut stream_failed = false;
         let mut last_update = Instant::now();
         for chunk in pcm.chunks(4_800) {
             if inner.generation.load(Ordering::Acquire) != generation { break; }
@@ -190,8 +179,10 @@ async fn playback_loop(inner: Arc<Inner>, generation: u64) {
                 p.error = "Ядро не приняло аудиоданные Jellyfin.".into();
                 p.active = false;
                 drop(p);
+                stream_failed = true;
                 break;
             }
+            if inner.generation.load(Ordering::Acquire) != generation { break; }
             first = false;
             if last_update.elapsed() >= Duration::from_secs(1) {
                 if let Ok(mut p) = inner.playback.lock() {
@@ -202,8 +193,8 @@ async fn playback_loop(inner: Arc<Inner>, generation: u64) {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        inner.pcm_end().await;
-        if inner.generation.load(Ordering::Acquire) != generation { break; }
+        if inner.generation.load(Ordering::Acquire) == generation { inner.pcm_end().await; }
+        if inner.generation.load(Ordering::Acquire) != generation || stream_failed { break; }
         let mut p = inner.playback.lock().unwrap_or_else(|e| e.into_inner());
         p.pos = p.duration;
         p.started = None;
