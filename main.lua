@@ -175,6 +175,7 @@ local function start_track(track, offset)
   state.transitioned = false
 
   local ok, result = pcall(jarvis.audio.play, stream_url(track, offset), {
+    start_sec = offset,
     duration = math.max(0, state.dur - offset),
   })
   if not ok then
@@ -544,6 +545,16 @@ end
 
 function command(text)
   local phrase = jarvis.norm(tostring(text or ""))
+  if phrase == "перемешай очередь джеллифин"
+    or phrase == "перемешай джеллифин"
+    or phrase == "включи случайный порядок джеллифин" then
+    if #state.queue == 0 then
+      return "В очереди Jellyfin нет следующих треков для перемешивания."
+    end
+    shuffle_queue()
+    state.shuffle = true
+    return "Перемешал очередь Jellyfin."
+  end
   if phrase ~= "включи джеллифин" and phrase ~= "включи радио из медиатеки" then
     return nil
   end
