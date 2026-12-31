@@ -1,0 +1,53 @@
+name: Rust build
+
+on:
+  push:
+    branches: [rust-port]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-build-${{ github.event.pull_request.head.ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+      - run: cargo install cargo-zigbuild --locked
+      - name: Build x86_64
+        run: cargo build --release --target x86_64-unknown-linux-gnu -p plugin
+      - name: Build aarch64
+        run: cargo zigbuild --release --target aarch64-unknown-linux-musl -p plugin
+      - name: Compress aarch64 binary with UPX
+        run: |
+          curl -fsSL https://github.com/upx/upx/releases/download/v5.3.1/upx-5.3.1-amd64_linux.tar.xz -o /tmp/upx.tar.xz
+          echo "a559745c9de96101f77cab4a71c396556181b748fcade73e51cc5a6268dcecad  /tmp/upx.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/upx.tar.xz -C /tmp
+          /tmp/upx-5.3.1-amd64_linux/upx --best --lzma target/aarch64-unknown-linux-musl/release/plugin
+          /tmp/upx-5.3.1-amd64_linux/upx -t target/aarch64-unknown-linux-musl/release/plugin
+      - name: Package aarch64 plugin
+        run: |
+          mkdir -p dist/arm64
+          cp target/aarch64-unknown-linux-musl/release/plugin dist/arm64/plugin
+          jq '.arch = "arm64"' plugin.json > dist/arm64/plugin.json
+          (cd dist/arm64 && zip -q -j ../jarvis-plugin-arm64.zip plugin plugin.json)
+      - name: Report artifact sizes
+        run: |
+          stat -c '%n %s bytes' target/aarch64-unknown-linux-musl/release/plugin dist/jarvis-plugin-arm64.zip
+      - name: Upload aarch64 ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-plugin-arm64
+          path: dist/jarvis-plugin-arm64.zip
+          if-no-files-found: error
