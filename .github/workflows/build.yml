@@ -29,6 +29,13 @@ jobs:
         run: cargo build --release --target x86_64-unknown-linux-gnu -p plugin
       - name: Build aarch64
         run: cargo zigbuild --release --target aarch64-unknown-linux-musl -p plugin
+      - name: Compress aarch64 binary with UPX
+        run: |
+          curl -fsSL https://github.com/upx/upx/releases/download/v5.3.1/upx-5.3.1-amd64_linux.tar.xz -o /tmp/upx.tar.xz
+          echo "a559745c9de96101f77cab4a71c396556181b748fcade73e51cc5a6268dcecad  /tmp/upx.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/upx.tar.xz -C /tmp
+          /tmp/upx-5.3.1-amd64_linux/upx --best --lzma target/aarch64-unknown-linux-musl/release/plugin
+          /tmp/upx-5.3.1-amd64_linux/upx -t target/aarch64-unknown-linux-musl/release/plugin
       - name: Package aarch64 plugin
         run: |
           mkdir -p dist/arm64
