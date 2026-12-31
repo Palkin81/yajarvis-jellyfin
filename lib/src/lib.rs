@@ -1,18 +1,5 @@
 use reqwest::{Client, header::{AUTHORIZATION, HeaderValue}};
 use serde_json::{Map, Value, json};
-use std::io::Cursor;
-use symphonia::{
-    core::{
-        audio::SampleBuffer,
-        codecs::DecoderOptions,
-        errors::Error as SymphoniaError,
-        formats::FormatOptions,
-        io::MediaSourceStream,
-        meta::MetadataOptions,
-        probe::Hint,
-    },
-    default::{get_codecs, get_probe},
-};
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -379,44 +366,27 @@ impl JellyfinClient {
 }
 
 pub fn decode_mp3(bytes: Vec<u8>) -> Result<Vec<i16>, String> {
-    let source = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
-    let mut hint = Hint::new();
-    hint.with_extension("mp3");
-    let probed = get_probe().format(&hint, source, &FormatOptions::default(), &MetadataOptions::default())
-        .map_err(|_| "Не удалось распознать аудиоформат Jellyfin.".to_owned())?;
-    let mut format = probed.format;
-    let track = format.default_track().ok_or("В аудиопотоке Jellyfin нет дорожки.")?;
-    let track_id = track.id;
-    let mut decoder = get_codecs().make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|_| "Не удалось создать декодер MP3.".to_owned())?;
-    let mut stereo = Vec::<i16>::new();
-    let mut sample_rate = 0u32;
-    loop {
-        let packet = match format.next_packet() {
-            Ok(packet) => packet,
-            Err(SymphoniaError::IoError(_)) => break,
-            Err(SymphoniaError::ResetRequired) => return Err("Формат аудиопотока неожиданно изменился.".into()),
-            Err(_) => break,
-        };
-        if packet.track_id() != track_id { continue; }
-        let decoded = match decoder.decode(&packet) {
-            Ok(decoded) => decoded,
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(_) => break,
-        };
-        sample_rate = decoded.spec().rate;
-        let channels = decoded.spec().channels.count().max(1);
-        let mut samples = SampleBuffer::<i16>::new(decoded.capacity() as u64, *decoded.spec());
-        samples.copy_interleaved_ref(decoded);
-        for frame in samples.samples().chunks(channels) {
-            let left = frame.first().copied().unwrap_or(0);
-            let right = frame.get(1).copied().unwrap_or(left);
-            stereo.push(left);
-            stereo.push(right);
+    let decoded = nanomp3::decode_all::<i16>(&bytes);
+    if decoded.format_changed {
+        return Err("Формат аудиопотока неожиданно изменился.".into());
+    }
+    let channels = decoded.channels.ok_or("В аудиопотоке Jellyfin нет аудиодорожки.")?;
+    if decoded.samples.is_empty() || decoded.sample_rate == 0 {
+        return Err("Декодер не получил аудиоданные.".into());
+    }
+    let mut stereo = Vec::with_capacity(decoded.samples.len() * 2 / channels.num() as usize);
+    match channels {
+        nanomp3::Channels::Mono => {
+            for sample in decoded.samples {
+                stereo.push(sample);
+                stereo.push(sample);
+            }
+        }
+        nanomp3::Channels::Stereo => {
+            stereo.extend(decoded.samples);
         }
     }
-    if stereo.is_empty() || sample_rate == 0 { return Err("Декодер не получил аудиоданные.".into()); }
-    Ok(resample_stereo(&stereo, sample_rate, 48_000))
+    Ok(resample_stereo(&stereo, decoded.sample_rate, 48_000))
 }
 
 fn resample_stereo(input: &[i16], source_rate: u32, target_rate: u32) -> Vec<i16> {
